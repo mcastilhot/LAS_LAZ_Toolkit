@@ -342,7 +342,98 @@ def work_prj_edit(files, mode, backup, emit):
     emit("done", files_ok, files_err, total_las, total_laz)
 
 
-# ── 4. Copiador PRJ ───────────────────────────────────────────────────────
+# ── 4. Copiador PRJ e Utilitários de Leitura PRJ ──────────────────────────
+def parse_prj_entries(prj_path: Path) -> list[str]:
+    """Extrai a lista de folhas (.las/.laz) declaradas em um arquivo .prj (TerraScan/Spatix)."""
+    try:
+        content = prj_path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        content = prj_path.read_text(encoding="latin-1", errors="ignore")
+
+    raw_entries: list[str] = []
+    for line in content.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        m = re.match(r'^Block\s+["\']?(.+?\.la[sz])["\']?\s*$', s, re.IGNORECASE)
+        if m:
+            raw_entries.append(m.group(1).strip())
+
+    if not raw_entries:
+        raw_entries = [
+            m.strip()
+            for m in re.findall(r'[^\s\n\r\t"\'<>|*?]+\.la[sz]', content, re.IGNORECASE)
+        ]
+
+    seen: set[str] = set()
+    unique: list[str] = []
+    for entry in raw_entries:
+        key = os.path.basename(entry).lower()
+        if key not in seen:
+            seen.add(key)
+            unique.append(entry)
+    return unique
+
+
+def resolve_prj_sheets(prj_paths: list[Path]) -> tuple[list[Path], list[str], int]:
+    """
+    Localiza as folhas listadas em um ou mais arquivos .prj buscando exclusivamente
+    na mesma pasta onde cada .prj está salvo.
+    Retorna: (arquivos_encontrados, folhas_faltantes, total_declarado)
+    """
+    encontrados: list[Path] = []
+    vistos_paths: set[str] = set()
+    faltantes: list[str] = []
+    vistos_faltantes: set[str] = set()
+    total_declarado = 0
+    multi_prj = len(prj_paths) > 1
+
+    dir_cache: dict[str, dict[str, Path]] = {}
+
+    for prj in prj_paths:
+        prj = Path(prj)
+        prj_dir = prj.parent
+        dir_key = str(prj_dir.resolve()).lower()
+        if dir_key not in dir_cache:
+            mapa: dict[str, Path] = {}
+            if prj_dir.is_dir():
+                for f in prj_dir.iterdir():
+                    if f.is_file() and f.suffix.lower() in (".las", ".laz"):
+                        mapa[f.name.lower()] = f
+            dir_cache[dir_key] = mapa
+        arquivos_pasta = dir_cache[dir_key]
+
+        entries = parse_prj_entries(prj)
+        for entry in entries:
+            total_declarado += 1
+            nome_arq = os.path.basename(entry)
+            achado = arquivos_pasta.get(nome_arq.lower())
+            if achado is None:
+                rel_cand = prj_dir / entry
+                try:
+                    if (
+                        rel_cand.is_file()
+                        and rel_cand.suffix.lower() in (".las", ".laz")
+                        and rel_cand.resolve().parent == prj_dir.resolve()
+                    ):
+                        achado = rel_cand
+                except Exception:
+                    pass
+
+            if achado is not None:
+                chave_p = str(achado.resolve()).lower()
+                if chave_p not in vistos_paths:
+                    vistos_paths.add(chave_p)
+                    encontrados.append(achado)
+            else:
+                rotulo_falta = f"{nome_arq} ({prj.name})" if multi_prj else nome_arq
+                if rotulo_falta.lower() not in vistos_faltantes:
+                    vistos_faltantes.add(rotulo_falta.lower())
+                    faltantes.append(rotulo_falta)
+
+    return encontrados, faltantes, total_declarado
+
+
 def work_copy(entries, src_folder, dest_folder, emit):
     ok = erros = 0
     for i, entry in enumerate(entries):
@@ -2069,6 +2160,7 @@ class Stats(QWidget):
 class FileList(QListWidget):
     """Lista de arquivos com arrastar-e-soltar; guarda uma lista de Paths."""
     dropped = Signal(int)
+    prj_dropped = Signal(list)
 
     def __init__(self, exts, fmt=None, mono: bool = False, recursive: bool = True) -> None:
         super().__init__()
@@ -2097,9 +2189,14 @@ class FileList(QListWidget):
 
     def dropEvent(self, e):
         paths = [Path(u.toLocalFile()) for u in e.mimeData().urls() if u.isLocalFile()]
-        n = self.add_paths(paths)
+        prjs = [p for p in paths if p.is_file() and p.suffix.lower() == ".prj" and ".prj" not in self.exts]
+        outros = [p for p in paths if p not in prjs]
+        n = self.add_paths(outros) if outros else 0
         e.acceptProposedAction()
-        self.dropped.emit(n)
+        if n or not prjs:
+            self.dropped.emit(n)
+        if prjs:
+            self.prj_dropped.emit(prjs)
 
     # --- dados ---
     def add_paths(self, paths, recursive: Optional[bool] = None) -> int:
@@ -3224,8 +3321,9 @@ class ExportClassesTab(ToolTab):
         tb.addWidget(mklabel("ENTRADA (LAS / LAZ):", "sec"))
         self.btn_add = mkbtn("+ Adicionar", self._add_files)
         self.btn_dir = mkbtn("Pasta", self._add_folder)
+        self.btn_prj = mkbtn("📄 Carregar PRJ...", self._add_prj)
         self.btn_clr = mkbtn("Limpar", self._clear, "danger")
-        for b in (self.btn_add, self.btn_dir, self.btn_clr):
+        for b in (self.btn_add, self.btn_dir, self.btn_prj, self.btn_clr):
             tb.addWidget(b)
         self.chk_sub = QCheckBox("Incluir subpastas")
         self.chk_sub.setChecked(False)
@@ -3234,9 +3332,10 @@ class ExportClassesTab(ToolTab):
         tb.addStretch(1)
         lay.addLayout(tb)
 
-        lay.addWidget(mklabel("Arraste e solte arquivos .LAS ou .LAZ aqui", "hint"))
+        lay.addWidget(mklabel("Arraste e solte arquivos .LAS, .LAZ ou .PRJ aqui", "hint"))
         self.flist = FileList((".las", ".laz"), recursive=False)
         self.flist.dropped.connect(self._after_add)
+        self.flist.prj_dropped.connect(self._load_prj_paths)
         lay.addWidget(self.flist, 1)
 
         # Configurações de Macro / Reclassificação / Filtro
@@ -3344,6 +3443,48 @@ class ExportClassesTab(ToolTab):
         f = QFileDialog.getExistingDirectory(self, "Selecionar pasta")
         if f:
             self._add([Path(f)])
+
+    def _add_prj(self) -> None:
+        ps, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Selecionar arquivo(s) PRJ (na mesma pasta dos LAS/LAZ)",
+            "",
+            "TerraSolid/Spatix PRJ (*.prj *.PRJ)",
+        )
+        if ps:
+            self._load_prj_paths([Path(p) for p in ps])
+
+    def _load_prj_paths(self, prj_paths: list[Path]) -> None:
+        if not prj_paths:
+            return
+        encontrados, faltantes, total_decl = resolve_prj_sheets(prj_paths)
+        nomes_prj = ", ".join(p.name for p in prj_paths)
+        pasta_ref = str(prj_paths[0].parent)
+
+        self.flist.reset_list()
+        if encontrados:
+            self.flist.add_paths(encontrados)
+        self.stats.set("total", len(self.flist.paths))
+
+        if total_decl == 0:
+            self.log.add(f"PRJ ({nomes_prj}): nenhuma folha .las/.laz declarada no arquivo.", "err")
+            self.status("Nenhuma folha encontrada no PRJ.")
+            return
+
+        tag_resumo = "ok" if encontrados else "err"
+        self.log.add(
+            f"PRJ carregado ({nomes_prj}): {len(encontrados)}/{total_decl} folha(s) encontrada(s) em '{pasta_ref}'.",
+            tag_resumo,
+        )
+        if faltantes:
+            self.log.add(
+                f"Folhas do PRJ ausentes na pasta ({len(faltantes)}): {', '.join(faltantes)}",
+                "err",
+            )
+        self.status(
+            f"PRJ ({nomes_prj}): {len(encontrados)} folha(s) carregada(s)"
+            + (f", {len(faltantes)} ausente(s)." if faltantes else ".")
+        )
 
     def _add(self, paths) -> None:
         self._after_add(self.flist.add_paths(paths))
@@ -3509,7 +3650,7 @@ class ExportClassesTab(ToolTab):
 
     def _busy(self, busy: bool) -> None:
         set_enabled([
-            self.btn_run, self.btn_add, self.btn_dir, self.btn_clr, self.btn_dest,
+            self.btn_run, self.btn_add, self.btn_dir, self.btn_prj, self.btn_clr, self.btn_dest,
             self.btn_rem, self.combo_fmt, self.edit_sufixo, self.edit_classes, self.tab_reclass,
         ], not busy)
         self.btn_run.setText("Exportando…" if busy else "▶  Exportar Classes")
@@ -3529,6 +3670,7 @@ class PoolTab(ToolTab):
     def __init__(self, status) -> None:
         super().__init__(status)
         self.cancel_event = threading.Event()
+        self.prj_paths: list[Path] = []
 
         layout_principal = QVBoxLayout(self)
 
@@ -3536,8 +3678,25 @@ class PoolTab(ToolTab):
         self.form_pastas = QFormLayout(grupo_pastas)
         self.edit_entrada = QLineEdit()
         self.edit_saida = QLineEdit()
-        self.form_pastas.addRow("Pasta com LAZ/LAS:",
-                                browse_row(self.edit_entrada, "Selecione a pasta com LAZ/LAS"))
+
+        self.widget_entrada = QWidget()
+        lay_entrada = browse_row(self.edit_entrada, "Selecione a pasta com LAZ/LAS")
+        lay_entrada.setContentsMargins(0, 0, 0, 0)
+        self.widget_entrada.setLayout(lay_entrada)
+
+        self.edit_prj = QLineEdit()
+        self.edit_prj.setReadOnly(True)
+        self.edit_prj.setPlaceholderText("Opcional — usa apenas as folhas do PRJ (deve estar na pasta dos LAZ/LAS)")
+        self.btn_sel_prj = mkbtn("Selecionar PRJ...", self._pick_prj)
+        self.btn_limpar_prj = mkbtn("Limpar", self._clear_prj)
+        self.btn_limpar_prj.setEnabled(False)
+        row_prj = QHBoxLayout()
+        row_prj.addWidget(self.edit_prj, 1)
+        row_prj.addWidget(self.btn_sel_prj)
+        row_prj.addWidget(self.btn_limpar_prj)
+
+        self.form_pastas.addRow("Pasta com LAZ/LAS:", self.widget_entrada)
+        self.form_pastas.addRow("Arquivo PRJ (opcional):", row_prj)
         self.form_pastas.addRow(self.SAIDA_LABEL,
                                 browse_row(self.edit_saida, "Selecione a pasta de saída"))
 
@@ -3601,25 +3760,97 @@ class PoolTab(ToolTab):
     def ok_path(self, r) -> str:
         raise NotImplementedError
 
+    # ---- filtro opcional por PRJ ----
+    def _pick_prj(self) -> None:
+        dir_ini = self.edit_entrada.text().strip()
+        if not dir_ini and self.prj_paths:
+            dir_ini = str(self.prj_paths[0].parent)
+        ps, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Selecionar arquivo(s) PRJ (na mesma pasta dos LAZ/LAS)",
+            dir_ini,
+            "TerraSolid/Spatix PRJ (*.prj *.PRJ)",
+        )
+        if not ps:
+            return
+        self.prj_paths = [Path(p) for p in ps]
+        nomes = "; ".join(p.name for p in self.prj_paths)
+        self.edit_prj.setText(nomes)
+        self.edit_prj.setToolTip("\n".join(str(p) for p in self.prj_paths))
+        self.edit_entrada.setText(str(self.prj_paths[0].parent))
+        self.widget_entrada.setEnabled(False)
+        self.btn_limpar_prj.setEnabled(True)
+
+        encontrados, faltantes, total_decl = resolve_prj_sheets(self.prj_paths)
+        if total_decl == 0:
+            self.log.add(f"PRJ ({nomes}): nenhuma folha .las/.laz declarada.", "err")
+        else:
+            tag_res = "ok" if encontrados else "err"
+            self.log.add(
+                f"PRJ selecionado ({nomes}): {len(encontrados)}/{total_decl} folha(s) encontrada(s) na pasta.",
+                tag_res,
+            )
+            if faltantes:
+                self.log.add(
+                    f"Folhas do PRJ ausentes na pasta ({len(faltantes)}): {', '.join(faltantes)}",
+                    "err",
+                )
+        self.status(f"Filtro PRJ ativo: {nomes} ({len(encontrados)} folha(s)).")
+
+    def _clear_prj(self) -> None:
+        self.prj_paths = []
+        self.edit_prj.clear()
+        self.edit_prj.setToolTip("")
+        self.widget_entrada.setEnabled(True)
+        self.btn_limpar_prj.setEnabled(False)
+        self.log.add("Filtro PRJ removido — serão usados todos os arquivos da pasta de entrada.", "muted")
+        self.status("Filtro PRJ removido.")
+
     # ---- fluxo comum ----
     def on_iniciar(self) -> None:
         if not LASPY_AVAILABLE:
             self.log.add("Erro: instale o laspy (pip install laspy[lazrs]).", "err")
             return
-        pasta_entrada = Path(self.edit_entrada.text().strip())
         pasta_saida = self.edit_saida.text().strip()
 
-        if not pasta_entrada.is_dir():
-            self.log.add("Erro: pasta de entrada inválida.", "err")
-            return
-        if not pasta_saida:
-            self.log.add("Erro: informe a pasta de saída.", "err")
-            return
+        if self.prj_paths:
+            inexistentes = [p for p in self.prj_paths if not p.is_file()]
+            if inexistentes:
+                self.log.add(f"Erro: arquivo PRJ não encontrado: {inexistentes[0]}", "err")
+                return
+            if not pasta_saida:
+                self.log.add("Erro: informe a pasta de saída.", "err")
+                return
 
-        arquivos = sorted(list(pasta_entrada.glob("*.laz")) + list(pasta_entrada.glob("*.las")))
-        if not arquivos:
-            self.log.add("Nenhum arquivo .laz/.las encontrado na pasta de entrada.", "err")
-            return
+            arquivos, faltantes, total_decl = resolve_prj_sheets(self.prj_paths)
+            nomes_prj = ", ".join(p.name for p in self.prj_paths)
+            if total_decl == 0:
+                self.log.add(f"Erro: nenhuma folha .las/.laz declarada no PRJ ({nomes_prj}).", "err")
+                return
+            self.log.add(
+                f"Filtro PRJ ({nomes_prj}): {len(arquivos)}/{total_decl} folha(s) localizada(s) na pasta."
+            )
+            if faltantes:
+                self.log.add(
+                    f"Folhas do PRJ ausentes na pasta ({len(faltantes)}): {', '.join(faltantes)}",
+                    "err",
+                )
+            if not arquivos:
+                self.log.add("Erro: nenhuma das folhas do PRJ foi encontrada na pasta.", "err")
+                return
+        else:
+            pasta_entrada = Path(self.edit_entrada.text().strip())
+            if not pasta_entrada.is_dir():
+                self.log.add("Erro: pasta de entrada inválida.", "err")
+                return
+            if not pasta_saida:
+                self.log.add("Erro: informe a pasta de saída.", "err")
+                return
+
+            arquivos = sorted(list(pasta_entrada.glob("*.laz")) + list(pasta_entrada.glob("*.las")))
+            if not arquivos:
+                self.log.add("Nenhum arquivo .laz/.las encontrado na pasta de entrada.", "err")
+                return
 
         job = self.prepare(arquivos, pasta_saida)
         if job is None:
@@ -3640,6 +3871,9 @@ class PoolTab(ToolTab):
     def _busy(self, busy: bool) -> None:
         self.btn_iniciar.setEnabled(not busy)
         self.btn_cancelar.setEnabled(busy)
+        self.btn_sel_prj.setEnabled(not busy)
+        self.btn_limpar_prj.setEnabled((not busy) and bool(self.prj_paths))
+        self.widget_entrada.setEnabled((not busy) and not bool(self.prj_paths))
 
     def _on_event(self, kind: str, *a) -> None:
         if kind == "progress":
