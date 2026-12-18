@@ -120,6 +120,7 @@ from PySide6.QtWidgets import (
     QRadioButton,
     QScrollArea,
     QSizePolicy,
+    QSlider,
     QSpinBox,
     QSplitter,
     QTableWidget,
@@ -147,7 +148,7 @@ except ImportError:
 
 try:
     import scipy
-    from scipy.spatial import Delaunay, cKDTree
+    from scipy.spatial import ConvexHull, Delaunay, cKDTree
     import rasterio
     import rasterio.io
     import rasterio.windows
@@ -1488,8 +1489,12 @@ class LatticeParams:
     epsg: Optional[int] = None
     # Parâmetros adicionais (compatibilidade Global Mapper 25 + TerraScan)
     grid_method: str = "TIN"        # "TIN", "BIN_MIN", "BIN_MAX", "BIN_AVG"
-    use_tightness: bool = False     # True = usa tightness_cells * grid_spacing (padrão GM 25)
-    tightness_cells: float = 32.0   # NO_DATA_DIST_MULT em células (0 = sem preenchimento de vazios)
+    use_tightness: bool = False     # True = usa Grid "No Data" Distance Criteria (GM 25)
+    tightness_cells: float = 92.0   # Grid "No Data" Distance Criteria [0..100+] (diagonais de célula)
+    auto_spacing: bool = False      # Automatic Spacing Multiple of Point Spacing (GM 25)
+    auto_spacing_mult: float = 5.0  # Múltiplo automático do espaçamento médio de pontos (padrão GM = 5)
+    ignore_zero_z: bool = False     # Ignore Zero Elevations (GM 25)
+    fill_entire_bbox: bool = False  # Fill Entire Bounding Box Instead of Just Inside Convex Hull (GM 25)
     sample_type: str = "F32"        # "F32" (32-bit float) ou "S16" (16-bit signed int)
     compress: str = "NONE"          # "NONE", "LZW", "DEFLATE", "PACKBITS"
     pixel_type: str = "AREA"        # "AREA" (PixelIsArea) ou "POINT" (PixelIsPoint / Vertical Grid GM)
@@ -1667,6 +1672,59 @@ def _interpolar_tin_em_blocos(
     return grid_z
 
 
+def _mascara_convex_hull_scanline(pop_2d: np.ndarray) -> np.ndarray:
+    """
+    Calcula a máscara exata de pixels dentro do Convex Hull 2D das células populadas
+    usando varredura por linha (scanline) sobre os extremos das linhas — O(n_lin * n_arestas).
+    Reproduz o comportamento padrão do Global Mapper 25 quando 'Fill Entire Bounding Box
+    Instead of Just Inside Convex Hull' está desmarcado.
+    """
+    n_lin, n_col = pop_2d.shape
+    rows_with_pts = np.flatnonzero(pop_2d.any(axis=1))
+    if len(rows_with_pts) < 2:
+        return pop_2d.copy()
+
+    first_col = np.argmax(pop_2d[rows_with_pts], axis=1)
+    last_col = n_col - 1 - np.argmax(pop_2d[rows_with_pts, ::-1], axis=1)
+    extremes = np.vstack([
+        np.column_stack([first_col, rows_with_pts]),
+        np.column_stack([last_col, rows_with_pts]),
+    ]).astype(np.float64)
+    extremes = np.unique(extremes, axis=0)
+    if len(extremes) < 3:
+        return pop_2d.copy()
+
+    try:
+        hull = ConvexHull(extremes)
+    except Exception:
+        return pop_2d.copy()
+
+    eq = hull.equations  # A*col + B*row + C <= 0
+    r_vec = np.arange(n_lin, dtype=np.float64)[:, None]
+    A = eq[:, 0][None, :]
+    B = eq[:, 1][None, :]
+    C = eq[:, 2][None, :]
+    rhs = 0.5 - B * r_vec - C
+
+    c_min_row = np.zeros(n_lin, dtype=np.float64)
+    c_max_row = np.full(n_lin, n_col - 1, dtype=np.float64)
+    pos_A = A[0] > 1e-12
+    neg_A = A[0] < -1e-12
+    zero_A = ~(pos_A | neg_A)
+
+    if pos_A.any():
+        c_max_row = np.minimum(c_max_row, np.min(rhs[:, pos_A] / A[:, pos_A], axis=1))
+    if neg_A.any():
+        c_min_row = np.maximum(c_min_row, np.max(rhs[:, neg_A] / A[:, neg_A], axis=1))
+    if zero_A.any():
+        bad_rows = np.any(rhs[:, zero_A] < 0, axis=1)
+        c_min_row[bad_rows] = 1.0
+        c_max_row[bad_rows] = 0.0
+
+    col_grid = np.arange(n_col)[None, :]
+    return (col_grid >= np.ceil(c_min_row)[:, None]) & (col_grid <= np.floor(c_max_row)[:, None])
+
+
 def _interpolar_binning_gm25(
     xyz_total: np.ndarray,
     x_min_saida: float,
@@ -1677,11 +1735,12 @@ def _interpolar_binning_gm25(
     outside_z: float,
     modo: str,
     tightness_cells: float,
+    fill_entire_bbox: bool = False,
 ) -> np.ndarray:
     """
-    Algoritmo Binning (Minimum / Maximum / Average) + Gap Fill IDW controlado por
-    Grid Tightness (NO_DATA_DIST_MULT em células), reproduzindo o Create Elevation Grid
-    do Global Mapper 25 com baixo consumo de memória.
+    Algoritmo Binning (Minimum - DTM / Maximum - DSM / Average) + Gap Fill IDW controlado por
+    Grid "No Data" Distance Criteria [0..100] (múltiplo da diagonal da célula = NO_DATA_DIST_MULT * sqrt(2))
+    e recorte opcional ao Convex Hull, reproduzindo fielmente o Global Mapper 25.
     """
     x = xyz_total[:, 0]
     y = xyz_total[:, 1]
@@ -1715,41 +1774,54 @@ def _interpolar_binning_gm25(
         populated = counts > 0
         grid_flat[populated] = (sums[populated] / counts[populated]).astype(np.float32)
 
-    # Preenchimento de vazios (Gap Fill IDW) até `tightness_cells` células de distância
+    # Preenchimento de vazios (Gap Fill IDW)
     if tightness_cells > 0 and populated.any() and not populated.all():
-        pop_indices = np.flatnonzero(populated)
-        vazio_indices = np.flatnonzero(~populated)
-        pop_lin, pop_col = np.divmod(pop_indices, n_col)
-        coords_pop = np.column_stack([pop_col.astype(np.float32), pop_lin.astype(np.float32)])
-        z_pop = grid_flat[pop_indices].astype(np.float64)
-        n_pop = len(z_pop)
+        pop_2d = populated.reshape((n_lin, n_col))
+        if fill_entire_bbox:
+            elegivel_vazio = ~populated
+        else:
+            hull_mask_2d = _mascara_convex_hull_scanline(pop_2d)
+            elegivel_vazio = (~pop_2d & hull_mask_2d).ravel()
 
-        arvore_bins = cKDTree(coords_pop)
-        k_viz = min(8, n_pop)
-        raio_max = float(tightness_cells) + 1e-6
+        vazio_indices = np.flatnonzero(elegivel_vazio)
+        if len(vazio_indices) > 0:
+            pop_indices = np.flatnonzero(populated)
+            pop_lin, pop_col = np.divmod(pop_indices, n_col)
+            coords_pop = np.column_stack([pop_col.astype(np.float32), pop_lin.astype(np.float32)])
+            z_pop = grid_flat[pop_indices].astype(np.float64)
+            n_pop = len(z_pop)
 
-        passo = 250_000
-        for i0 in range(0, len(vazio_indices), passo):
-            bloco_vaz = vazio_indices[i0 : i0 + passo]
-            v_lin, v_col = np.divmod(bloco_vaz, n_col)
-            coords_vaz = np.column_stack([v_col.astype(np.float32), v_lin.astype(np.float32)])
-            dists, nbrs = arvore_bins.query(coords_vaz, k=k_viz, distance_upper_bound=raio_max)
-            if dists.ndim == 1:
-                dists = dists[:, None]
-                nbrs = nbrs[:, None]
+            arvore_bins = cKDTree(coords_pop, balanced_tree=False, compact_nodes=False)
+            k_viz = min(6, n_pop)
+            # No Global Mapper, 100 (Loose máximo) considera todas as células válidas;
+            # valores < 100 multiplicam a diagonal da célula (sqrt(2) pixels).
+            if tightness_cells >= 100.0:
+                raio_max = np.inf
+            else:
+                raio_max = float(tightness_cells) * np.sqrt(2.0) + 1e-6
 
-            valid = np.isfinite(dists) & (nbrs < n_pop)
-            if not valid.any():
-                continue
-            pesos = np.where(valid, 1.0 / (np.maximum(dists, 1e-6) ** 2), 0.0)
-            soma_pesos = pesos.sum(axis=1)
-            tem_interp = soma_pesos > 0
-            if not tem_interp.any():
-                continue
-            nbrs_seguros = np.where(valid, nbrs, 0)
-            z_viz = z_pop[nbrs_seguros]
-            z_interp = (pesos[tem_interp] * z_viz[tem_interp]).sum(axis=1) / soma_pesos[tem_interp]
-            grid_flat[bloco_vaz[tem_interp]] = z_interp.astype(np.float32)
+            passo = 250_000
+            for i0 in range(0, len(vazio_indices), passo):
+                bloco_vaz = vazio_indices[i0 : i0 + passo]
+                v_lin, v_col = np.divmod(bloco_vaz, n_col)
+                coords_vaz = np.column_stack([v_col.astype(np.float32), v_lin.astype(np.float32)])
+                dists, nbrs = arvore_bins.query(coords_vaz, k=k_viz, distance_upper_bound=raio_max)
+                if dists.ndim == 1:
+                    dists = dists[:, None]
+                    nbrs = nbrs[:, None]
+
+                valid = np.isfinite(dists) & (nbrs < n_pop)
+                if not valid.any():
+                    continue
+                pesos = np.where(valid, 1.0 / (np.maximum(dists, 1e-6) ** 2), 0.0)
+                soma_pesos = pesos.sum(axis=1)
+                tem_interp = soma_pesos > 0
+                if not tem_interp.any():
+                    continue
+                nbrs_seguros = np.where(valid, nbrs, 0)
+                z_viz = z_pop[nbrs_seguros]
+                z_interp = (pesos[tem_interp] * z_viz[tem_interp]).sum(axis=1) / soma_pesos[tem_interp]
+                grid_flat[bloco_vaz[tem_interp]] = z_interp.astype(np.float32)
 
     return grid_flat.reshape((n_lin, n_col))
 
@@ -1770,19 +1842,35 @@ def process_lattice_block(params: LatticeParams) -> LatticeResult:
             )
         )
 
+        if params.ignore_zero_z and xyz_total.shape[0] > 0:
+            xyz_total = xyz_total[np.abs(xyz_total[:, 2]) > 1e-9]
+
         min_pts = 1 if params.grid_method.startswith("BIN_") else 3
         if xyz_total.shape[0] < min_pts:
             return LatticeResult(
                 laz_path=str(laz_path),
                 ok=False,
                 message=(
-                    f"Menos de {min_pts} ponto(s) nas classes {sorted(classes_alvo)} "
-                    "(verifique a lista de classes)."
+                    f"Menos de {min_pts} ponto(s) válidos nas classes {sorted(classes_alvo)} "
+                    "(verifique a lista de classes / Ignore Zero Elevations)."
                 ),
             )
 
+        # --- Resolução manual ou Automatic Spacing Multiple of Point Spacing (Global Mapper 25) ---
+        if params.auto_spacing:
+            area_nom = max((x_max_nom - x_min_nom) * (y_max_nom - y_min_nom), 1.0)
+            # Conta pontos dentro do bbox nominal para estimar o espaçamento médio real
+            m_nom = (
+                (xyz_total[:, 0] >= x_min_nom) & (xyz_total[:, 0] <= x_max_nom)
+                & (xyz_total[:, 1] >= y_min_nom) & (xyz_total[:, 1] <= y_max_nom)
+            )
+            n_nom = max(int(np.count_nonzero(m_nom)), 1)
+            pt_spacing = np.sqrt(area_nom / n_nom)
+            res = max(round(float(pt_spacing * params.auto_spacing_mult), 3), 0.01)
+        else:
+            res = params.grid_spacing
+
         # --- extensão de saída: bbox nominal (própria folha) + Expand by, alinhado ao Grid spacing ---
-        res = params.grid_spacing
         x_min_saida = np.floor((x_min_nom - params.expand_by) / res) * res
         x_max_saida = np.ceil((x_max_nom + params.expand_by) / res) * res
         y_min_saida = np.floor((y_min_nom - params.expand_by) / res) * res
@@ -1804,9 +1892,13 @@ def process_lattice_block(params: LatticeParams) -> LatticeResult:
             grid_z = _interpolar_binning_gm25(
                 xyz_total, x_min_saida, y_max_saida, n_col, n_lin, res,
                 nodata_efetivo, params.grid_method, params.tightness_cells,
+                fill_entire_bbox=params.fill_entire_bbox,
             )
         else:
-            max_edge_m = (params.tightness_cells * res) if params.use_tightness else params.max_triangle
+            if params.use_tightness:
+                max_edge_m = 0.0 if params.tightness_cells >= 100.0 else (params.tightness_cells * np.sqrt(2.0) * res)
+            else:
+                max_edge_m = params.max_triangle
             grid_z = _interpolar_tin_em_blocos(
                 xyz_total, cols_centros, lins_centros, nodata_efetivo, max_edge_m,
             )
@@ -4851,51 +4943,93 @@ class LatticeTab(PoolTab):
 
         # Seletor de Padrão / Preset
         self.cb_preset = QComboBox()
-        self.cb_preset.addItem("TerraScan / TerraModeler — Export Lattice Model (Padrão atual)", "TERRASCAN")
-        self.cb_preset.addItem("Global Mapper 25 — MDT / Terreno (Binning Mínimo + LZW)", "GM25_MDT")
-        self.cb_preset.addItem("Global Mapper 25 — MDS / Superfície (Binning Máximo + LZW)", "GM25_MDS")
-        self.cb_preset.addItem("Global Mapper 25 — TIN (Triangulação + Tightness + LZW)", "GM25_TIN")
-        self.cb_preset.addItem("Global Mapper 25 — Binning Médio (Average + LZW)", "GM25_AVG")
+        self.cb_preset.addItem("TerraScan / TerraModeler — Export Lattice Model", "TERRASCAN")
+        self.cb_preset.addItem("Global Mapper 25 — MDT (Binning Minimum Value - DTM | 0,25m | [92])", "GM25_MDT")
+        self.cb_preset.addItem("Global Mapper 25 — MDS (Binning Maximum Value - DSM | 0,25m | [92])", "GM25_MDS")
+        self.cb_preset.addItem("Global Mapper 25 — Binning (Average Value | 0,25m | [92])", "GM25_AVG")
+        self.cb_preset.addItem("Global Mapper 25 — Triangulation (Planar TIN)", "GM25_TIN")
         self.cb_preset.currentIndexChanged.connect(self._on_preset_changed)
         f.addRow("Padrão / Software:", self.cb_preset)
 
         self.cb_method = QComboBox()
-        self.cb_method.addItem("Triangulation (TIN — Delaunay Linear)", "TIN")
-        self.cb_method.addItem("Binning — Minimum Value (MDT Global Mapper 25)", "BIN_MIN")
-        self.cb_method.addItem("Binning — Maximum Value (MDS Global Mapper 25)", "BIN_MAX")
-        self.cb_method.addItem("Binning — Average Value (Média Global Mapper 25)", "BIN_AVG")
+        self.cb_method.addItem("Triangulation (Planar TIN / Delaunay)", "TIN")
+        self.cb_method.addItem("Binning (Minimum Value - DTM)", "BIN_MIN")
+        self.cb_method.addItem("Binning (Maximum Value - DSM)", "BIN_MAX")
+        self.cb_method.addItem("Binning (Average Value)", "BIN_AVG")
         self.cb_method.currentIndexChanged.connect(self._on_method_or_gap_mode_changed)
-        f.addRow("Grid Method (Algoritmo):", self.cb_method)
+        f.addRow("Grid Method:", self.cb_method)
 
         self.edit_classes = QLineEdit("2,9,103")
-        f.addRow("Class (classes separadas por vírgula):", self.edit_classes)
+        f.addRow("Filter Lidar Class (vírgula):", self.edit_classes)
+
+        # Grid Spacing: Manual vs Automatic Multiple of Point Spacing (igual ao Global Mapper 25)
+        sp_row = QHBoxLayout()
+        self.rb_sp_manual = QRadioButton("Manual (m):")
+        self.rb_sp_manual.setChecked(True)
+        self.spin_grid = spin_d(0.01, 1000.0, 1.0, 3, 0.05)
+        self.rb_sp_auto = QRadioButton("Auto (Múltiplo Point Spacing):")
+        self.spin_auto_mult = spin_d(0.5, 100.0, 5.0, 1, 0.5)
+        self.spin_auto_mult.setEnabled(False)
+        self.rb_sp_manual.toggled.connect(self._on_spacing_mode_toggled)
+        sp_row.addWidget(self.rb_sp_manual)
+        sp_row.addWidget(self.spin_grid)
+        sp_row.addSpacing(12)
+        sp_row.addWidget(self.rb_sp_auto)
+        sp_row.addWidget(self.spin_auto_mult)
+        sp_row.addStretch(1)
+        f.addRow("Grid Spacing:", sp_row)
+
         self.spin_expand = spin_d(0.0, 10000.0, 1.0)
         f.addRow("Expand by (m):", self.spin_expand)
-        self.spin_grid = spin_d(0.01, 1000.0, 1.0, 3)
-        f.addRow("Grid spacing / Resolution (m):", self.spin_grid)
 
         self.cb_gap_mode = QComboBox()
         self.cb_gap_mode.addItem("Max triangle em metros (TerraModeler)", "MAX_TRI")
-        self.cb_gap_mode.addItem("Grid Tightness em células (Global Mapper 25 — NO_DATA_DIST_MULT)", "TIGHTNESS")
+        self.cb_gap_mode.addItem('Grid "No Data" Distance Criteria [Tight ↔ Loose] (Global Mapper 25)', "TIGHTNESS")
         self.cb_gap_mode.currentIndexChanged.connect(self._on_method_or_gap_mode_changed)
-        f.addRow("Controle de vazios / bordas:", self.cb_gap_mode)
+        f.addRow("Critério de No Data:", self.cb_gap_mode)
 
         self.spin_max_tri = spin_d(0.1, 100000.0, 200.0)
         f.addRow("Max triangle (m, aresta máxima TIN):", self.spin_max_tri)
 
-        self.spin_tightness = spin_d(0.0, 500.0, 32.0, 1, 1.0)
-        f.addRow("Grid Tightness (células; 0 = sem preencher vazios):", self.spin_tightness)
+        # Slider Tight <-> Loose + valor numérico [92] igual ao Global Mapper 25
+        tight_row = QHBoxLayout()
+        self.lbl_tight_tag = QLabel("Tight")
+        self.slider_tightness = QSlider(Qt.Orientation.Horizontal)
+        self.slider_tightness.setRange(0, 100)
+        self.slider_tightness.setValue(92)
+        self.lbl_loose_tag = QLabel("Loose")
+        self.spin_tightness = spin_d(0.0, 500.0, 92.0, 1, 1.0)
+        self.spin_tightness.setFixedWidth(75)
+        self.slider_tightness.valueChanged.connect(self._on_slider_tightness_changed)
+        self.spin_tightness.valueChanged.connect(self._on_spin_tightness_changed)
+        tight_row.addWidget(self.lbl_tight_tag)
+        tight_row.addWidget(self.slider_tightness, 1)
+        tight_row.addWidget(self.lbl_loose_tag)
+        tight_row.addWidget(self.spin_tightness)
+        self.lbl_nodata_crit = QLabel('Grid "No Data" Distance Criteria [92]:')
+        f.addRow(self.lbl_nodata_crit, tight_row)
+
+        # Opções adicionais da janela Grid Creation Options do Global Mapper 25
+        gm_flags_row = QHBoxLayout()
+        self.check_ignore_zero = QCheckBox("Ignore Zero Elevations")
+        self.check_ignore_zero.setChecked(False)
+        self.check_fill_bbox = QCheckBox("Fill Entire Bounding Box Instead of Just Inside Convex Hull")
+        self.check_fill_bbox.setChecked(False)
+        gm_flags_row.addWidget(self.check_ignore_zero)
+        gm_flags_row.addWidget(self.check_fill_bbox)
+        gm_flags_row.addStretch(1)
+        f.addRow("Opções de Grade (GM 25):", gm_flags_row)
 
         self.spin_buffer = spin_d(0.0, 100000.0, 100.0)
         f.addRow("Model buffer (m, busca em folhas vizinhas):", self.spin_buffer)
         self.spin_outside = spin_d(-1e9, 1e9, -99999.0)
         f.addRow("Outside Z / NoData:", self.spin_outside)
 
-        # Opções de arquivo GeoTIFF (Global Mapper 25 Export Options)
+        # Opções de arquivo GeoTIFF (Global Mapper 25 Data Type & Export Options)
         self.cb_sample = QComboBox()
-        self.cb_sample.addItem("Elevation 32-bit Float (Precisão decimal — Recomendado)", "F32")
-        self.cb_sample.addItem("Elevation 16-bit Integer (Metros inteiros — Arquivo menor)", "S16")
-        f.addRow("Sample Type (Tipo vertical):", self.cb_sample)
+        self.cb_sample.addItem("32-bit Floating Point (Elevation Values — Padrão)", "F32")
+        self.cb_sample.addItem("16-bit Signed Integer (Metros inteiros — Arquivo menor)", "S16")
+        f.addRow("Data Type (Vertical):", self.cb_sample)
 
         self.cb_compress = QComboBox()
         self.cb_compress.addItem("Nenhuma (Não comprimido — Padrão TerraModeler)", "NONE")
@@ -4936,6 +5070,26 @@ class LatticeTab(PoolTab):
         self._on_method_or_gap_mode_changed()
         return g
 
+    def _on_spacing_mode_toggled(self, manual_on: bool) -> None:
+        self.spin_grid.setEnabled(manual_on)
+        self.spin_auto_mult.setEnabled(not manual_on)
+
+    def _on_slider_tightness_changed(self, val: int) -> None:
+        if abs(self.spin_tightness.value() - val) >= 0.05:
+            self.spin_tightness.blockSignals(True)
+            self.spin_tightness.setValue(float(val))
+            self.spin_tightness.blockSignals(False)
+        self.lbl_nodata_crit.setText(f'Grid "No Data" Distance Criteria [{val}]:')
+
+    def _on_spin_tightness_changed(self, val: float) -> None:
+        ival = int(round(min(max(val, 0.0), 100.0)))
+        if self.slider_tightness.value() != ival:
+            self.slider_tightness.blockSignals(True)
+            self.slider_tightness.setValue(ival)
+            self.slider_tightness.blockSignals(False)
+        txt_val = f"{int(val)}" if abs(val - round(val)) < 1e-6 else f"{val:.1f}"
+        self.lbl_nodata_crit.setText(f'Grid "No Data" Distance Criteria [{txt_val}]:')
+
     def _set_combo_data(self, combo: QComboBox, data_val: str) -> None:
         idx = combo.findData(data_val)
         if idx >= 0:
@@ -4945,7 +5099,6 @@ class LatticeTab(PoolTab):
         method = self.cb_method.currentData() or "TIN"
         is_bin = method.startswith("BIN_")
         if is_bin:
-            # No Binning do Global Mapper 25 o preenchimento de vazios é sempre via Grid Tightness
             self._set_combo_data(self.cb_gap_mode, "TIGHTNESS")
             self.cb_gap_mode.setEnabled(False)
         else:
@@ -4953,15 +5106,21 @@ class LatticeTab(PoolTab):
 
         use_tight = is_bin or (self.cb_gap_mode.currentData() == "TIGHTNESS")
         self.spin_max_tri.setEnabled(not use_tight)
+        self.slider_tightness.setEnabled(use_tight)
         self.spin_tightness.setEnabled(use_tight)
+        self.check_fill_bbox.setEnabled(is_bin)
 
     def _on_preset_changed(self) -> None:
         preset = self.cb_preset.currentData() or "TERRASCAN"
         if preset == "TERRASCAN":
             self._set_combo_data(self.cb_method, "TIN")
             self._set_combo_data(self.cb_gap_mode, "MAX_TRI")
+            self.rb_sp_manual.setChecked(True)
+            self.spin_grid.setValue(1.0)
             self.spin_expand.setValue(1.0)
             self.spin_max_tri.setValue(200.0)
+            self.check_ignore_zero.setChecked(False)
+            self.check_fill_bbox.setChecked(False)
             self.spin_outside.setValue(-99999.0)
             self._set_combo_data(self.cb_sample, "F32")
             self._set_combo_data(self.cb_compress, "NONE")
@@ -4977,8 +5136,13 @@ class LatticeTab(PoolTab):
             }
             self._set_combo_data(self.cb_method, method_map.get(preset, "BIN_MIN"))
             self._set_combo_data(self.cb_gap_mode, "TIGHTNESS")
+            self.rb_sp_manual.setChecked(True)
+            self.spin_grid.setValue(0.25)
+            self.spin_auto_mult.setValue(5.0)
             self.spin_expand.setValue(0.0)
-            self.spin_tightness.setValue(32.0)
+            self.spin_tightness.setValue(92.0)
+            self.check_ignore_zero.setChecked(False)
+            self.check_fill_bbox.setChecked(False)
             self.spin_outside.setValue(-32767.0)
             self._set_combo_data(self.cb_sample, "F32")
             self._set_combo_data(self.cb_compress, "LZW")
@@ -5008,6 +5172,10 @@ class LatticeTab(PoolTab):
             grid_method=method,
             use_tightness=use_tightness,
             tightness_cells=self.spin_tightness.value(),
+            auto_spacing=self.rb_sp_auto.isChecked(),
+            auto_spacing_mult=self.spin_auto_mult.value(),
+            ignore_zero_z=self.check_ignore_zero.isChecked(),
+            fill_entire_bbox=self.check_fill_bbox.isChecked(),
             sample_type=self.cb_sample.currentData() or "F32",
             compress=self.cb_compress.currentData() or "NONE",
             pixel_type=self.cb_pixel.currentData() or "AREA",
