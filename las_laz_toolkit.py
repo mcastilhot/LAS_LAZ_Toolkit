@@ -268,6 +268,257 @@ def work_metadata(files, emit):
     emit("done")
 
 
+# ── 1B. Validação de EPSG (cabeçalho LAS/LAZ) ─────────────────────────────
+def _extract_epsg_from_vlrs(header) -> tuple[Optional[int], str]:
+    """Fallback de leitura direta de EPSG via VLRs GeoTIFF (34735) ou WKT (2112)."""
+    import struct as _struct
+
+    vlrs = list(getattr(header, "vlrs", []) or [])
+    evlrs = list(getattr(header, "evlrs", []) or [])
+    for v in vlrs + evlrs:
+        uid = str(getattr(v, "user_id", "")).strip()
+        rid = getattr(v, "record_id", None)
+        if uid == "LASF_Projection" and rid == 34735:
+            data = getattr(v, "record_data", b"")
+            if isinstance(data, (bytes, bytearray)) and len(data) >= 8:
+                n_shorts = len(data) // 2
+                vals = _struct.unpack(f"<{n_shorts}H", data[: n_shorts * 2])
+                num_keys = vals[3] if len(vals) >= 4 else 0
+                for k in range(num_keys):
+                    base = 4 + k * 4
+                    if base + 3 >= len(vals):
+                        break
+                    key_id, tiff_tag_loc, count, val_offset = vals[base : base + 4]
+                    # 3072 = ProjectedCSTypeGeoKey, 2048 = GeographicTypeGeoKey
+                    if key_id in (3072, 2048) and tiff_tag_loc == 0 and count == 1:
+                        if 1000 <= val_offset <= 99999 and val_offset != 32767:
+                            return int(val_offset), f"GeoTIFF Key {key_id}"
+        elif uid == "LASF_Projection" and rid in (2111, 2112):
+            raw = getattr(v, "record_data", b"")
+            if isinstance(raw, (bytes, bytearray)):
+                wkt_txt = raw.decode("utf-8", errors="ignore").strip("\x00 ")
+            else:
+                wkt_txt = str(getattr(v, "string", "") or "")
+            if wkt_txt:
+                m_all = re.findall(r'(?:AUTHORITY|ID)\s*\[\s*"EPSG"\s*,\s*"?(\d+)"?\s*\]', wkt_txt, re.IGNORECASE)
+                if m_all:
+                    return int(m_all[-1]), "WKT VLR"
+    return None, ""
+
+
+def inspect_las_epsg(
+    path: str,
+    expected_epsg: Optional[int],
+    expected_version: str = "",
+    expected_format: str = "",
+) -> tuple[bool, str, str, str, str, str]:
+    """
+    Lê apenas o cabeçalho do LAS/LAZ e valida EPSG, Versão (1.2/1.3/1.4) e Formato (LAS/LAZ).
+    Retorna: (ok, status_code, epsg_txt, versao_txt, formato_txt, detalhe)
+    """
+    with _open_reader(path) as reader:
+        header = reader.header
+
+    versao_txt = f"{header.version.major}.{header.version.minor}"
+    ext = os.path.splitext(path)[1].lower()
+    is_compressed = bool(getattr(header, "are_points_compressed", False))
+    fmt_real = "LAZ" if is_compressed else "LAS"
+
+    if ext == ".laz" and not is_compressed:
+        formato_txt = "LAS (renomeado .laz)"
+    elif ext == ".las" and is_compressed:
+        formato_txt = "LAZ (renomeado .las)"
+    else:
+        formato_txt = fmt_real
+
+    crs = None
+    crs_err = ""
+    try:
+        crs = header.parse_crs()
+    except Exception as exc:
+        crs_err = str(exc)
+
+    expected_crs = None
+    if expected_epsg is not None:
+        try:
+            import pyproj as _pyproj
+            expected_crs = _pyproj.CRS.from_epsg(expected_epsg)
+        except Exception:
+            expected_crs = None
+
+    found_epsg: Optional[int] = None
+    crs_name = ""
+
+    if crs is not None:
+        crs_name = str(getattr(crs, "name", "") or "").strip()
+        try:
+            found_epsg = crs.to_epsg()
+            if found_epsg is None:
+                found_epsg = crs.to_epsg(min_confidence=70)
+        except Exception:
+            found_epsg = None
+
+        # Se for CRS composto (horizontal + vertical), checa sub-CRSs (ex.: SIRGAS 2000 UTM + vertical)
+        if found_epsg is None and getattr(crs, "is_compound", False):
+            for sub in getattr(crs, "sub_crs_list", []) or []:
+                try:
+                    sub_epsg = sub.to_epsg() or sub.to_epsg(min_confidence=70)
+                except Exception:
+                    sub_epsg = None
+                if expected_epsg is not None and sub_epsg == expected_epsg:
+                    found_epsg = sub_epsg
+                    crs_name = str(getattr(sub, "name", crs_name) or crs_name).strip()
+                    break
+                if found_epsg is None and sub_epsg is not None:
+                    found_epsg = sub_epsg
+
+        # Checagem por equivalência de CRS (quando WKT não traz tag EPSG explícita mas é o mesmo CRS)
+        if found_epsg is None and expected_crs is not None:
+            try:
+                if crs == expected_crs or any(
+                    sub == expected_crs for sub in (getattr(crs, "sub_crs_list", []) or [])
+                ):
+                    found_epsg = expected_epsg
+            except Exception:
+                pass
+
+    # Fallback direto via VLRs (GeoTIFF / WKT)
+    if found_epsg is None:
+        vlr_epsg, vlr_src = _extract_epsg_from_vlrs(header)
+        if vlr_epsg is not None:
+            found_epsg = vlr_epsg
+            if not crs_name:
+                crs_name = vlr_src
+
+    epsg_txt = f"EPSG:{found_epsg}" if found_epsg is not None else ("Sem código EPSG" if crs is not None else "-")
+
+    problemas_cod: list[str] = []
+    problemas_det: list[str] = []
+
+    # 1. Validação de EPSG
+    if expected_epsg is not None:
+        if found_epsg is None:
+            if crs is not None:
+                problemas_cod.append("CRS_SEM_EPSG")
+                problemas_det.append(
+                    f"CRS presente ({crs_name or 'sem nome'}), sem código EPSG identificável (esperado EPSG:{expected_epsg})"
+                )
+            elif crs_err:
+                problemas_cod.append("ERRO_CRS")
+                problemas_det.append(f"Falha ao interpretar CRS: {crs_err}")
+            else:
+                problemas_cod.append("SEM_CRS")
+                problemas_det.append(f"Sem CRS/EPSG no cabeçalho (esperado EPSG:{expected_epsg})")
+        elif found_epsg != expected_epsg:
+            problemas_cod.append("EPSG_DIVERGENTE")
+            det_e = f"EPSG esperado {expected_epsg}, encontrado {found_epsg}"
+            if crs_name:
+                det_e += f" ({crs_name})"
+            problemas_det.append(det_e)
+
+    # 2. Validação de Versão (1.2 / 1.3 / 1.4)
+    if expected_version:
+        if versao_txt != expected_version:
+            problemas_cod.append("VERSAO_DIVERGENTE")
+            problemas_det.append(f"Versão esperada {expected_version}, encontrada {versao_txt}")
+
+    # 3. Validação de Formato (LAS / LAZ) — checa extensão E compressão real
+    if expected_format:
+        exp_ext = ".laz" if expected_format == "LAZ" else ".las"
+        if ext == ".laz" and not is_compressed:
+            problemas_cod.append("FORMATO_FALSO_LAZ")
+            problemas_det.append("Extensão .laz, mas conteúdo NÃO está comprimido (LAS renomeado)")
+        elif ext == ".las" and is_compressed:
+            problemas_cod.append("FORMATO_FALSO_LAS")
+            problemas_det.append("Extensão .las, mas conteúdo está comprimido (LAZ renomeado)")
+        elif fmt_real != expected_format or ext != exp_ext:
+            problemas_cod.append("FORMATO_DIVERGENTE")
+            problemas_det.append(f"Formato esperado {expected_format}, encontrado {formato_txt} ({ext})")
+
+    if not problemas_cod:
+        det_ok = f"OK ({crs_name})" if crs_name else "OK"
+        return True, "OK", epsg_txt, versao_txt, formato_txt, det_ok
+
+    return False, " + ".join(problemas_cod), epsg_txt, versao_txt, formato_txt, " | ".join(problemas_det)
+
+
+def work_validate_epsg(
+    files: list[str],
+    expected_epsg: Optional[int],
+    expected_version: str,
+    expected_format: str,
+    emit,
+) -> None:
+    """Valida EPSG, Versão e Formato (LAS/LAZ) lendo apenas o cabeçalho."""
+    laz_ok = _has_laz_backend()
+    total = len(files)
+    ok_count = 0
+    prob_count = 0
+
+    for idx, path in enumerate(files, start=1):
+        nome = os.path.basename(path)
+        try:
+            ext = os.path.splitext(path)[1].lower()
+            if ext == ".laz" and not laz_ok:
+                prob_count += 1
+                emit("row", nome, path, False, "SEM_BACKEND", "-", "-", "-",
+                     "Sem backend para .LAZ (instale 'lazrs' ou 'laszip')")
+            else:
+                is_ok, status_code, epsg_txt, versao_txt, formato_txt, detalhe = inspect_las_epsg(
+                    path, expected_epsg, expected_version, expected_format
+                )
+                if is_ok:
+                    ok_count += 1
+                else:
+                    prob_count += 1
+                emit("row", nome, path, is_ok, status_code, epsg_txt, versao_txt, formato_txt, detalhe)
+        except Exception as ex:  # noqa: BLE001
+            prob_count += 1
+            emit("row", nome, path, False, "ERRO_LEITURA", "-", "-", "-", f"Erro ao abrir arquivo: {ex}")
+        emit("progress", idx, total)
+
+    emit("done", ok_count, prob_count)
+
+
+def build_epsg_problems_txt(
+    results: list[dict],
+    expected_epsg: Optional[int],
+    expected_version: str = "",
+    expected_format: str = "",
+) -> str:
+    """Monta o relatório TXT listando os arquivos LAS/LAZ com problema de EPSG, Versão ou Formato."""
+    total = len(results)
+    problemas = [r for r in results if not r["ok"]]
+    ok_count = total - len(problemas)
+    agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    criterios = []
+    criterios.append(f"EPSG: {f'EPSG:{expected_epsg}' if expected_epsg is not None else 'Qualquer'}")
+    criterios.append(f"Versão: {expected_version or 'Qualquer'}")
+    criterios.append(f"Formato: {expected_format or 'Qualquer'}")
+    crit_txt = "  |  ".join(criterios)
+
+    linhas = [
+        "=" * 86,
+        "RELATÓRIO DE VALIDAÇÃO — LAS / LAZ (EPSG / VERSÃO / FORMATO)",
+        f"Data/Hora: {agora}",
+        f"Critérios esperados: {crit_txt}",
+        f"Total verificado: {total}  |  OK: {ok_count}  |  Com problema: {len(problemas)}",
+        "=" * 86,
+        "",
+    ]
+    if not problemas:
+        linhas.append(f"Nenhum arquivo com problema! Todos os {total} arquivo(s) atendem aos critérios.")
+    else:
+        linhas.append("ARQUIVOS COM PROBLEMA:")
+        linhas.append("Arquivo\tStatus\tEPSG\tVersão\tFormato\tDetalhe\tCaminho")
+        for r in problemas:
+            linhas.append(
+                f"{r['arquivo']}\t{r['status']}\t{r['epsg']}\t{r['versao']}\t{r['formato']}\t{r['detalhe']}\t{r['caminho']}"
+            )
+    return "\n".join(linhas) + "\n"
+
+
 
 # ── 5. .LAZ -> .laz ───────────────────────────────────────────────────────
 def work_lowercase_laz(files, emit):
@@ -1235,6 +1486,14 @@ class LatticeParams:
     criar_tfw: bool = True
     extensao: str = "tif"
     epsg: Optional[int] = None
+    # Parâmetros adicionais (compatibilidade Global Mapper 25 + TerraScan)
+    grid_method: str = "TIN"        # "TIN", "BIN_MIN", "BIN_MAX", "BIN_AVG"
+    use_tightness: bool = False     # True = usa tightness_cells * grid_spacing (padrão GM 25)
+    tightness_cells: float = 32.0   # NO_DATA_DIST_MULT em células (0 = sem preenchimento de vazios)
+    sample_type: str = "F32"        # "F32" (32-bit float) ou "S16" (16-bit signed int)
+    compress: str = "NONE"          # "NONE", "LZW", "DEFLATE", "PACKBITS"
+    pixel_type: str = "AREA"        # "AREA" (PixelIsArea) ou "POINT" (PixelIsPoint / Vertical Grid GM)
+    criar_prj: bool = False         # Gera arquivo .prj WKT ao lado do .tif (opção GM 25)
 
 
 @dataclass
@@ -1291,8 +1550,212 @@ def _construir_indice_vizinhos(arquivos: list[Path], model_buffer: float) -> dic
     return vizinhos_por_arquivo
 
 
+def _build_gtiff_profile(
+    n_lin: int,
+    n_col: int,
+    transform_raster,
+    epsg: Optional[int],
+    outside_z: float,
+    sample_type: str = "F32",
+    compress: str = "NONE",
+) -> tuple[dict, str, float]:
+    """Monta o profile GeoTIFF compatível com TerraModeler ou Global Mapper 25."""
+    is_s16 = (sample_type == "S16")
+    dtype_str = "int16" if is_s16 else "float32"
+    nodata_val = float(int(np.clip(round(outside_z), -32768, 32767))) if is_s16 else float(outside_z)
+
+    perfil: dict = {
+        "driver": "GTiff",
+        "height": n_lin,
+        "width": n_col,
+        "count": 1,
+        "dtype": dtype_str,
+        "crs": f"EPSG:{epsg}" if epsg else None,
+        "transform": transform_raster,
+        "nodata": int(nodata_val) if is_s16 else nodata_val,
+        "BIGTIFF": "IF_SAFER",
+    }
+    comp = (compress or "NONE").upper()
+    if comp in ("LZW", "DEFLATE", "PACKBITS"):
+        perfil["compress"] = comp.lower()
+        if comp in ("LZW", "DEFLATE"):
+            perfil["predictor"] = 2 if is_s16 else 3
+        if n_col >= 256 and n_lin >= 256:
+            perfil["tiled"] = True
+            perfil["blockxsize"] = 256
+            perfil["blockysize"] = 256
+    return perfil, dtype_str, nodata_val
+
+
+def _escrever_prj_wkt_auxiliar(tif_path: str, epsg: Optional[int]) -> None:
+    """Gera o arquivo .prj (ESRI WKT) ao lado do GeoTIFF, igual à opção do Global Mapper 25."""
+    if not epsg:
+        return
+    prj_out = Path(tif_path).with_suffix(".prj")
+    # Segurança: nunca sobrescrever um projeto [TerraScan project] existente na mesma pasta
+    if prj_out.is_file():
+        try:
+            head = prj_out.read_text(encoding="latin-1", errors="ignore")[:120]
+            if "[terrascan project]" in head.lower() or "block " in head.lower():
+                return
+        except Exception:
+            return
+    try:
+        from pyproj import CRS as _CRS
+        wkt = _CRS.from_epsg(int(epsg)).to_wkt("WKT1_ESRI")
+        prj_out.write_text(wkt + "\n", encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _interpolar_tin_em_blocos(
+    xyz_total: np.ndarray,
+    cols_centros: np.ndarray,
+    lins_centros: np.ndarray,
+    outside_z: float,
+    max_edge_m: float,
+    chunk_rows: int = 256,
+) -> np.ndarray:
+    """Interpolação TIN (Delaunay Linear) processada em faixas de linhas para economizar RAM."""
+    n_col = len(cols_centros)
+    n_lin = len(lins_centros)
+    tri = Delaunay(xyz_total[:, :2])
+    grid_z = np.full((n_lin, n_col), outside_z, dtype=np.float32)
+
+    for r0 in range(0, n_lin, chunk_rows):
+        r1 = min(r0 + chunk_rows, n_lin)
+        gx, gy = np.meshgrid(cols_centros, lins_centros[r0:r1])
+        pts_bloco = np.column_stack([gx.ravel(), gy.ravel()])
+        simplex_idx = tri.find_simplex(pts_bloco)
+        dentro = simplex_idx >= 0
+        if not dentro.any():
+            continue
+
+        s_idx = simplex_idx[dentro]
+        simplices = tri.simplices[s_idx]
+        v0 = xyz_total[simplices[:, 0], :2]
+        v1 = xyz_total[simplices[:, 1], :2]
+        v2 = xyz_total[simplices[:, 2], :2]
+        maior_aresta = np.maximum(
+            np.maximum(np.linalg.norm(v0 - v1, axis=1), np.linalg.norm(v1 - v2, axis=1)),
+            np.linalg.norm(v2 - v0, axis=1),
+        )
+        if max_edge_m > 0:
+            valido = maior_aresta <= max_edge_m
+        else:
+            valido = np.ones(len(maior_aresta), dtype=bool)
+
+        if not valido.any():
+            continue
+
+        s_idx_val = s_idx[valido]
+        simplices_val = simplices[valido]
+        pts_val = pts_bloco[dentro][valido]
+
+        transform = tri.transform[s_idx_val]
+        b0 = pts_val - transform[:, 2]
+        bary = np.einsum("ijk,ik->ij", transform[:, :2], b0)
+        bary_completo = np.column_stack([bary, 1.0 - bary.sum(axis=1)])
+        z_simplex = xyz_total[simplices_val, 2]
+        z_interp = np.sum(bary_completo * z_simplex, axis=1).astype(np.float32)
+
+        bloco_flat = np.full(pts_bloco.shape[0], outside_z, dtype=np.float32)
+        indices_dentro = np.flatnonzero(dentro)
+        bloco_flat[indices_dentro[valido]] = z_interp
+        grid_z[r0:r1, :] = bloco_flat.reshape((r1 - r0, n_col))
+
+    return grid_z
+
+
+def _interpolar_binning_gm25(
+    xyz_total: np.ndarray,
+    x_min_saida: float,
+    y_max_saida: float,
+    n_col: int,
+    n_lin: int,
+    res: float,
+    outside_z: float,
+    modo: str,
+    tightness_cells: float,
+) -> np.ndarray:
+    """
+    Algoritmo Binning (Minimum / Maximum / Average) + Gap Fill IDW controlado por
+    Grid Tightness (NO_DATA_DIST_MULT em células), reproduzindo o Create Elevation Grid
+    do Global Mapper 25 com baixo consumo de memória.
+    """
+    x = xyz_total[:, 0]
+    y = xyz_total[:, 1]
+    z = xyz_total[:, 2]
+
+    col_idx = np.floor((x - x_min_saida) / res).astype(np.int64)
+    lin_idx = np.floor((y_max_saida - y) / res).astype(np.int64)
+    mask_in = (col_idx >= 0) & (col_idx < n_col) & (lin_idx >= 0) & (lin_idx < n_lin)
+
+    n_cells = n_lin * n_col
+    grid_flat = np.full(n_cells, outside_z, dtype=np.float32)
+    if not mask_in.any():
+        return grid_flat.reshape((n_lin, n_col))
+
+    flat_idx = lin_idx[mask_in] * n_col + col_idx[mask_in]
+    z_in = z[mask_in]
+
+    if modo == "BIN_MIN":
+        acc = np.full(n_cells, np.inf, dtype=np.float64)
+        np.minimum.at(acc, flat_idx, z_in)
+        populated = np.isfinite(acc)
+        grid_flat[populated] = acc[populated].astype(np.float32)
+    elif modo == "BIN_MAX":
+        acc = np.full(n_cells, -np.inf, dtype=np.float64)
+        np.maximum.at(acc, flat_idx, z_in)
+        populated = np.isfinite(acc)
+        grid_flat[populated] = acc[populated].astype(np.float32)
+    else:  # BIN_AVG
+        sums = np.bincount(flat_idx, weights=z_in, minlength=n_cells)
+        counts = np.bincount(flat_idx, minlength=n_cells)
+        populated = counts > 0
+        grid_flat[populated] = (sums[populated] / counts[populated]).astype(np.float32)
+
+    # Preenchimento de vazios (Gap Fill IDW) até `tightness_cells` células de distância
+    if tightness_cells > 0 and populated.any() and not populated.all():
+        pop_indices = np.flatnonzero(populated)
+        vazio_indices = np.flatnonzero(~populated)
+        pop_lin, pop_col = np.divmod(pop_indices, n_col)
+        coords_pop = np.column_stack([pop_col.astype(np.float32), pop_lin.astype(np.float32)])
+        z_pop = grid_flat[pop_indices].astype(np.float64)
+        n_pop = len(z_pop)
+
+        arvore_bins = cKDTree(coords_pop)
+        k_viz = min(8, n_pop)
+        raio_max = float(tightness_cells) + 1e-6
+
+        passo = 250_000
+        for i0 in range(0, len(vazio_indices), passo):
+            bloco_vaz = vazio_indices[i0 : i0 + passo]
+            v_lin, v_col = np.divmod(bloco_vaz, n_col)
+            coords_vaz = np.column_stack([v_col.astype(np.float32), v_lin.astype(np.float32)])
+            dists, nbrs = arvore_bins.query(coords_vaz, k=k_viz, distance_upper_bound=raio_max)
+            if dists.ndim == 1:
+                dists = dists[:, None]
+                nbrs = nbrs[:, None]
+
+            valid = np.isfinite(dists) & (nbrs < n_pop)
+            if not valid.any():
+                continue
+            pesos = np.where(valid, 1.0 / (np.maximum(dists, 1e-6) ** 2), 0.0)
+            soma_pesos = pesos.sum(axis=1)
+            tem_interp = soma_pesos > 0
+            if not tem_interp.any():
+                continue
+            nbrs_seguros = np.where(valid, nbrs, 0)
+            z_viz = z_pop[nbrs_seguros]
+            z_interp = (pesos[tem_interp] * z_viz[tem_interp]).sum(axis=1) / soma_pesos[tem_interp]
+            grid_flat[bloco_vaz[tem_interp]] = z_interp.astype(np.float32)
+
+    return grid_flat.reshape((n_lin, n_col))
+
+
 def process_lattice_block(params: LatticeParams) -> LatticeResult:
-    """Processa uma folha: filtra classes -> TIN (com pontos de vizinhos no buffer) -> GeoTIFF."""
+    """Processa uma folha: filtra classes -> TIN ou Binning (TerraScan / Global Mapper 25) -> GeoTIFF."""
     t0 = time.time()
     laz_path = Path(params.laz_path)
     nome_base = laz_path.stem
@@ -1307,12 +1770,13 @@ def process_lattice_block(params: LatticeParams) -> LatticeResult:
             )
         )
 
-        if xyz_total.shape[0] < 3:
+        min_pts = 1 if params.grid_method.startswith("BIN_") else 3
+        if xyz_total.shape[0] < min_pts:
             return LatticeResult(
                 laz_path=str(laz_path),
                 ok=False,
                 message=(
-                    f"Menos de 3 pontos nas classes {sorted(classes_alvo)} "
+                    f"Menos de {min_pts} ponto(s) nas classes {sorted(classes_alvo)} "
                     "(verifique a lista de classes)."
                 ),
             )
@@ -1329,63 +1793,40 @@ def process_lattice_block(params: LatticeParams) -> LatticeResult:
 
         cols_centros = x_min_saida + (np.arange(n_col) + 0.5) * res
         lins_centros = y_max_saida - (np.arange(n_lin) + 0.5) * res
-        grid_x, grid_y = np.meshgrid(cols_centros, lins_centros)
-        pontos_grid = np.column_stack([grid_x.ravel(), grid_y.ravel()])
 
-        tri = Delaunay(xyz_total[:, :2])
-        simplex_idx = tri.find_simplex(pontos_grid)
+        transform_raster = from_origin(x_min_saida, y_max_saida, res, res)
+        perfil, dtype_str, nodata_efetivo = _build_gtiff_profile(
+            n_lin, n_col, transform_raster, params.epsg, params.outside_z,
+            sample_type=params.sample_type, compress=params.compress,
+        )
 
-        grid_z = np.full(pontos_grid.shape[0], params.outside_z, dtype=np.float32)
-        dentro = simplex_idx >= 0
-
-        if dentro.any():
-            simplices = tri.simplices[simplex_idx[dentro]]
-
-            # comprimento da maior aresta de cada triângulo (filtro "Max triangle")
-            v0 = xyz_total[simplices[:, 0], :2]
-            v1 = xyz_total[simplices[:, 1], :2]
-            v2 = xyz_total[simplices[:, 2], :2]
-            maior_aresta = np.maximum(
-                np.maximum(np.linalg.norm(v0 - v1, axis=1), np.linalg.norm(v1 - v2, axis=1)),
-                np.linalg.norm(v2 - v0, axis=1),
+        if params.grid_method.startswith("BIN_"):
+            grid_z = _interpolar_binning_gm25(
+                xyz_total, x_min_saida, y_max_saida, n_col, n_lin, res,
+                nodata_efetivo, params.grid_method, params.tightness_cells,
             )
-            valido_triangulo = maior_aresta <= params.max_triangle
+        else:
+            max_edge_m = (params.tightness_cells * res) if params.use_tightness else params.max_triangle
+            grid_z = _interpolar_tin_em_blocos(
+                xyz_total, cols_centros, lins_centros, nodata_efetivo, max_edge_m,
+            )
 
-            transform = tri.transform[simplex_idx[dentro]]
-            pts_dentro = pontos_grid[dentro]
-            b0 = pts_dentro - transform[:, 2]
-            bary = np.einsum("ijk,ik->ij", transform[:, :2], b0)
-            bary_completo = np.column_stack([bary, 1 - bary.sum(axis=1)])
-            z_simplex = xyz_total[simplices, 2]
-            z_interp = np.sum(bary_completo * z_simplex, axis=1).astype(np.float32)
-
-            indices_dentro_global = np.flatnonzero(dentro)
-            indices_validos = indices_dentro_global[valido_triangulo]
-            grid_z[indices_validos] = z_interp[valido_triangulo]
-            # pontos em triângulos maiores que max_triangle ficam com outside_z
-            # (sem preenchimento por vizinho mais próximo -- é assim que o
-            # Export Lattice Model do TerraModeler se comporta: vira vazio)
-
-        grid_z = grid_z.reshape((n_lin, n_col))
+        if dtype_str == "int16":
+            mask_nd = np.isclose(grid_z, nodata_efetivo)
+            arr_out = np.clip(np.rint(grid_z), -32768, 32767).astype(np.int16)
+            arr_out[mask_nd] = np.int16(int(nodata_efetivo))
+        else:
+            arr_out = grid_z.astype(np.float32, copy=False)
 
         out_dir = Path(params.output_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         extensao = params.extensao.lstrip(".")
         tif_path = str(out_dir / f"{nome_base}.{extensao}")
 
-        transform_raster = from_origin(x_min_saida, y_max_saida, res, res)
-        perfil = {
-            "driver": "GTiff",
-            "height": n_lin,
-            "width": n_col,
-            "count": 1,
-            "dtype": "float32",
-            "crs": f"EPSG:{params.epsg}" if params.epsg else None,
-            "transform": transform_raster,
-            "nodata": params.outside_z,
-        }
+        area_or_point = "Point" if params.pixel_type == "POINT" else "Area"
         with rasterio.open(tif_path, "w", **perfil) as dst:
-            dst.write(grid_z, 1)
+            dst.write(arr_out, 1)
+            dst.update_tags(AREA_OR_POINT=area_or_point)
 
         tfw_path = ""
         if params.criar_tfw:
@@ -1395,6 +1836,9 @@ def process_lattice_block(params: LatticeParams) -> LatticeResult:
                     f"{res}\n0.0\n0.0\n{-res}\n"
                     f"{x_min_saida + res / 2}\n{y_max_saida - res / 2}\n"
                 )
+
+        if params.criar_prj:
+            _escrever_prj_wkt_auxiliar(tif_path, params.epsg)
 
         return LatticeResult(
             laz_path=str(laz_path),
@@ -1426,6 +1870,11 @@ def _gerar_mosaico_geral(
     output_path: str,
     outside_z: float,
     criar_tfw: bool,
+    compress: str = "LZW",
+    sample_type: str = "F32",
+    pixel_type: str = "AREA",
+    criar_prj: bool = False,
+    epsg: Optional[int] = None,
 ) -> tuple[int, int]:
     """
     Junta os GeoTIFFs individuais em um único GeoTIFF "geral".
@@ -1476,18 +1925,25 @@ def _gerar_mosaico_geral(
             [ds for _, ds in datasets_recortados], nodata=outside_z
         )
 
-        perfil = datasets_recortados[0][1].profile.copy()
-        perfil.update(
-            {
-                "height": mosaico.shape[1],
-                "width": mosaico.shape[2],
-                "transform": transform_mosaico,
-                "nodata": outside_z,
-                "compress": "lzw",
-            }
+        comp_eff = compress if (compress and compress.upper() != "NONE") else "LZW"
+        perfil, dtype_str, nodata_val = _build_gtiff_profile(
+            mosaico.shape[1], mosaico.shape[2], transform_mosaico,
+            epsg, outside_z, sample_type=sample_type, compress=comp_eff,
         )
+        if epsg is None and datasets_recortados[0][1].crs is not None:
+            perfil["crs"] = datasets_recortados[0][1].crs
+
+        if dtype_str == "int16":
+            mask_nd = np.isclose(mosaico, outside_z)
+            dados_out = np.clip(np.rint(mosaico), -32768, 32767).astype(np.int16)
+            dados_out[mask_nd] = np.int16(int(nodata_val))
+        else:
+            dados_out = mosaico.astype(np.float32, copy=False)
+
+        area_or_point = "Point" if pixel_type == "POINT" else "Area"
         with rasterio.open(output_path, "w", **perfil) as dst:
-            dst.write(mosaico)
+            dst.write(dados_out)
+            dst.update_tags(AREA_OR_POINT=area_or_point)
 
         if criar_tfw:
             res_x = transform_mosaico.a
@@ -1500,6 +1956,9 @@ def _gerar_mosaico_geral(
                     f"{res_x}\n0.0\n0.0\n{res_y}\n"
                     f"{x_origem + res_x / 2}\n{y_origem + res_y / 2}\n"
                 )
+
+        if criar_prj:
+            _escrever_prj_wkt_auxiliar(output_path, epsg)
 
         return mosaico.shape[2], mosaico.shape[1]
     finally:
@@ -1963,7 +2422,17 @@ def work_lattice(arquivos, kw, gerar_mosaico, nome_mosaico, max_workers, cancel,
             emit("log", f"Gerando GeoTIFF geral (mosaico) com {len(tifs)} folha(s)...")
             caminho = str(Path(kw["output_dir"]) / nome_mosaico)
             try:
-                n_col, n_lin = _gerar_mosaico_geral(tifs, caminho, kw["outside_z"], kw["criar_tfw"])
+                n_col, n_lin = _gerar_mosaico_geral(
+                    tifs,
+                    caminho,
+                    kw["outside_z"],
+                    kw["criar_tfw"],
+                    compress=kw.get("compress", "LZW"),
+                    sample_type=kw.get("sample_type", "F32"),
+                    pixel_type=kw.get("pixel_type", "AREA"),
+                    criar_prj=kw.get("criar_prj", False),
+                    epsg=kw.get("epsg"),
+                )
                 emit("log", f"[OK] Mosaico geral -> {caminho} ({n_col} x {n_lin} px)")
             except Exception as exc:  # noqa: BLE001
                 emit("log", f"[FALHA] Erro ao gerar mosaico geral: {exc}")
@@ -2581,6 +3050,403 @@ class MetadataTab(ToolTab):
     def on_clear_log(self) -> None:
         self.log.clear()
         self.log.add("LOG limpo.", "muted")
+
+
+# ==========================================================================
+#  ABA 1B — VALIDAR EPSG (LAS / LAZ)
+# ==========================================================================
+
+class EpsgCheckTab(ToolTab):
+    """Valida o EPSG do cabeçalho de arquivos LAS/LAZ e gera relatório TXT dos arquivos com problema."""
+
+    def __init__(self, status) -> None:
+        super().__init__(status)
+        self._results: list[dict] = []
+        self._expected_epsg: Optional[int] = 31982
+        self._expected_version: str = ""
+        self._expected_format: str = ""
+        self._auto_txt_path: str = ""
+
+        root = QVBoxLayout(self)
+
+        if not LASPY_AVAILABLE:
+            root.addWidget(mklabel(
+                "A biblioteca laspy não está instalada.\n"
+                "Instale com:  pip install laspy[lazrs]  e reinicie o programa.",
+                "warn",
+            ))
+
+        # Barra de entrada
+        tb = QHBoxLayout()
+        tb.addWidget(mklabel("ENTRADA (LAS / LAZ):", "sec"))
+        self.btn_add_files = mkbtn("+ Adicionar", self.on_add_files)
+        self.btn_add_dir = mkbtn("Pasta", self.on_add_dir)
+        self.btn_add_prj = mkbtn("📄 Carregar PRJ...", self.on_add_prj)
+        self.btn_clear = mkbtn("Limpar", self.on_clear_list, "danger")
+        self.chk_rec = QCheckBox("Incluir subpastas")
+        self.chk_rec.setChecked(True)
+        self.chk_rec.toggled.connect(lambda v: setattr(self.flist, "recursive", v))
+        for b in (self.btn_add_files, self.btn_add_dir, self.btn_add_prj, self.btn_clear, self.chk_rec):
+            tb.addWidget(b)
+        tb.addStretch(1)
+        root.addLayout(tb)
+
+        root.addWidget(mklabel("Arraste e solte arquivos .LAS, .LAZ, pastas ou .PRJ aqui:", "hint"))
+        self.flist = FileList((".las", ".laz"), fmt=lambda p: str(p), recursive=True)
+        self.flist.dropped.connect(self._after_add)
+        self.flist.prj_dropped.connect(self._load_prj_paths)
+        root.addWidget(self.flist, 1)
+
+        # Configurações da validação
+        cfg_box, cfg_lay = card()
+        r1 = QHBoxLayout()
+        r1.addWidget(mklabel("EPSG ESPERADO:", "sec"))
+        self.edit_epsg = QLineEdit("31982")
+        self.edit_epsg.setPlaceholderText("Ex.: 31982 (vazio = qualquer)")
+        self.edit_epsg.setFixedWidth(150)
+        r1.addWidget(self.edit_epsg)
+
+        r1.addWidget(mklabel("VERSÃO:", "sec"))
+        self.cb_version = QComboBox()
+        self.cb_version.addItem("1.2", "1.2")
+        self.cb_version.addItem("1.4", "1.4")
+        self.cb_version.addItem("1.3", "1.3")
+        self.cb_version.addItem("Qualquer (não validar)", "")
+        self.cb_version.setCurrentIndex(0)
+        r1.addWidget(self.cb_version)
+
+        r1.addWidget(mklabel("FORMATO:", "sec"))
+        self.cb_format = QComboBox()
+        self.cb_format.addItem(".LAZ (Comprimido)", "LAZ")
+        self.cb_format.addItem(".LAS (Descomprimido)", "LAS")
+        self.cb_format.addItem("Qualquer (não validar)", "")
+        self.cb_format.setCurrentIndex(0)
+        r1.addWidget(self.cb_format)
+
+        r1.addStretch(1)
+        self.chk_only_prob = QCheckBox("Mostrar apenas problemas")
+        self.chk_only_prob.setChecked(False)
+        self.chk_only_prob.toggled.connect(self._rebuild_table)
+        r1.addWidget(self.chk_only_prob)
+        cfg_lay.addLayout(r1)
+
+        r2 = QHBoxLayout()
+        self.chk_auto_txt = QCheckBox("Salvar TXT de problemas automaticamente ao concluir:")
+        self.chk_auto_txt.setChecked(True)
+        self.chk_auto_txt.toggled.connect(self._on_auto_txt_toggled)
+        r2.addWidget(self.chk_auto_txt)
+        self.edit_txt_out = QLineEdit()
+        self.edit_txt_out.setPlaceholderText("Vazio = gera automaticamente na pasta dos arquivos (problemas_validacao_*.txt)")
+        self.btn_pick_txt = mkbtn("Escolher TXT...", self.on_pick_txt)
+        r2.addWidget(self.edit_txt_out, 1)
+        r2.addWidget(self.btn_pick_txt)
+        cfg_lay.addLayout(r2)
+        root.addWidget(cfg_box)
+
+        # Estatísticas
+        self.stats = Stats([
+            ("total", "Total na fila", False),
+            ("ok", "Conformes (OK)", False),
+            ("prob", "Com Problema", True),
+        ])
+        root.addWidget(self.stats)
+
+        # Ações
+        run = QHBoxLayout()
+        self.btn_run = mkbtn("▶  Validar Arquivos", self.on_run, "primary")
+        if not LASPY_AVAILABLE:
+            self.btn_run.setEnabled(False)
+        self.btn_save_txt = mkbtn("Salvar TXT (Problemas)", self.on_save_problems_txt)
+        self.btn_copy_prob = mkbtn("Copiar Problemas", self.on_copy_problems)
+        self.btn_save_txt.setEnabled(False)
+        self.btn_copy_prob.setEnabled(False)
+        run.addWidget(self.btn_run)
+        run.addWidget(self.pb, 1)
+        run.addWidget(self.btn_save_txt)
+        run.addWidget(self.btn_copy_prob)
+        root.addLayout(run)
+
+        # Tabela de resultados
+        root.addWidget(mklabel("Resultados da validação:", "hint"))
+        self.table = make_table(["Arquivo", "Status", "EPSG", "Versão", "Formato", "Detalhes", "Caminho"])
+        root.addWidget(self.table, 2)
+
+        # Log
+        root.addWidget(mklabel("Log de validação:", "hint"))
+        self.log = LogView(90)
+        root.addWidget(self.log, 1)
+
+    def _on_auto_txt_toggled(self, checked: bool) -> None:
+        self.edit_txt_out.setEnabled(checked)
+        self.btn_pick_txt.setEnabled(checked)
+
+    def _parse_epsg_input(self) -> Optional[int]:
+        raw = self.edit_epsg.text().strip().upper()
+        if raw.startswith("EPSG:"):
+            raw = raw[5:].strip()
+        if not raw.isdigit():
+            return None
+        val = int(raw)
+        return val if 1000 <= val <= 999999 else None
+
+    def _after_add(self, n: int) -> None:
+        if n:
+            self.stats.set("total", len(self.flist.paths))
+            self.status(f"{n} arquivo(s) adicionado(s). Total: {len(self.flist.paths)}.")
+
+    def on_add_files(self) -> None:
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "Selecionar arquivos LAS/LAZ", "", "Arquivos LAS/LAZ (*.las *.laz *.LAS *.LAZ)"
+        )
+        if files:
+            n = self.flist.add_paths([Path(f) for f in files])
+            self._after_add(n)
+            self.log.add(f"Adicionados {n} arquivo(s) selecionado(s).")
+
+    def on_add_dir(self) -> None:
+        pasta = QFileDialog.getExistingDirectory(self, "Selecionar pasta com .las/.laz")
+        if not pasta:
+            return
+        n = self.flist.add_paths([Path(pasta)], recursive=self.chk_rec.isChecked())
+        if n == 0:
+            self.log.add("Aviso: nenhum .las/.laz novo encontrado nessa pasta.", "err")
+        else:
+            self._after_add(n)
+            self.log.add(f"Adicionados {n} arquivo(s) da pasta '{pasta}'.")
+
+    def on_add_prj(self) -> None:
+        ps, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Selecionar arquivo(s) PRJ (na mesma pasta dos LAS/LAZ)",
+            "",
+            "TerraSolid/Spatix PRJ (*.prj *.PRJ)",
+        )
+        if ps:
+            self._load_prj_paths([Path(p) for p in ps])
+
+    def _load_prj_paths(self, prj_paths: list[Path]) -> None:
+        if not prj_paths:
+            return
+        encontrados, faltantes, total_decl = resolve_prj_sheets(prj_paths)
+        nomes_prj = ", ".join(p.name for p in prj_paths)
+        pasta_ref = str(prj_paths[0].parent)
+
+        self.flist.reset_list()
+        if encontrados:
+            self.flist.add_paths(encontrados)
+        self.stats.set("total", len(self.flist.paths))
+
+        if total_decl == 0:
+            self.log.add(f"PRJ ({nomes_prj}): nenhuma folha .las/.laz declarada no arquivo.", "err")
+            return
+        tag_res = "ok" if encontrados else "err"
+        self.log.add(
+            f"PRJ carregado ({nomes_prj}): {len(encontrados)}/{total_decl} folha(s) encontrada(s) em '{pasta_ref}'.",
+            tag_res,
+        )
+        if faltantes:
+            self.log.add(
+                f"Folhas do PRJ ausentes na pasta ({len(faltantes)}): {', '.join(faltantes)}",
+                "err",
+            )
+        self.status(f"PRJ carregado: {len(encontrados)} folha(s).")
+
+    def on_clear_list(self) -> None:
+        self.flist.reset_list()
+        self.table.setRowCount(0)
+        self._results.clear()
+        self.stats.reset()
+        self.pb.setVisible(False)
+        self.btn_save_txt.setEnabled(False)
+        self.btn_copy_prob.setEnabled(False)
+        self.log.add("Lista limpa.", "muted")
+        self.status("Lista limpa.")
+
+    def on_pick_txt(self) -> None:
+        epsg = self._parse_epsg_input() or 31982
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Escolher arquivo TXT para salvar os problemas",
+            f"problemas_epsg_{epsg}.txt",
+            "Arquivo de Texto (*.txt);;Todos (*.*)",
+        )
+        if path:
+            if not path.lower().endswith(".txt"):
+                path += ".txt"
+            self.edit_txt_out.setText(path)
+
+    def _add_table_row(self, r: dict) -> None:
+        if self.chk_only_prob.isChecked() and r["ok"]:
+            return
+        table_add(self.table, [r["arquivo"], r["status"], r["epsg"], r["versao"], r["formato"], r["detalhe"], r["caminho"]])
+
+    def _rebuild_table(self) -> None:
+        self.table.setRowCount(0)
+        for r in self._results:
+            self._add_table_row(r)
+
+    def _default_txt_name(self, epsg: Optional[int], versao: str, formato: str) -> str:
+        partes = ["problemas_validacao"]
+        if epsg is not None:
+            partes.append(f"epsg{epsg}")
+        if versao:
+            partes.append(f"v{versao.replace('.', '')}")
+        if formato:
+            partes.append(formato)
+        return "_".join(partes) + ".txt"
+
+    def on_run(self) -> None:
+        if not LASPY_AVAILABLE:
+            warn(self, "Dependência ausente", "Instale a biblioteca laspy:\npip install laspy[lazrs]")
+            return
+        raw_epsg = self.edit_epsg.text().strip()
+        epsg = self._parse_epsg_input() if raw_epsg else None
+        if raw_epsg and epsg is None:
+            warn(self, "EPSG inválido", "Informe um código EPSG numérico válido (ex.: 31982) ou deixe vazio para não validar EPSG.")
+            return
+        versao = self.cb_version.currentData() or ""
+        formato = self.cb_format.currentData() or ""
+        if epsg is None and not versao and not formato:
+            warn(self, "Nenhum critério", "Informe ao menos um critério (EPSG, Versão ou Formato) para validar.")
+            return
+        files = [str(p) for p in self.flist.paths]
+        if not files:
+            warn(self, "Atenção", "Adicione pelo menos um arquivo, pasta ou PRJ antes de validar.")
+            return
+
+        self._expected_epsg = epsg
+        self._expected_version = versao
+        self._expected_format = formato
+        self._results.clear()
+        self.table.setRowCount(0)
+        self.stats.set("total", len(files))
+        self.stats.reset("ok", "prob")
+        self.btn_save_txt.setEnabled(False)
+        self.btn_copy_prob.setEnabled(False)
+
+        if self.chk_auto_txt.isChecked():
+            txt_custom = self.edit_txt_out.text().strip()
+            if txt_custom:
+                self._auto_txt_path = txt_custom if txt_custom.lower().endswith(".txt") else txt_custom + ".txt"
+            else:
+                pasta_base = Path(files[0]).parent
+                self._auto_txt_path = str(pasta_base / self._default_txt_name(epsg, versao, formato))
+        else:
+            self._auto_txt_path = ""
+
+        self._start_pb(len(files))
+        self._busy(True)
+        self.log.clear()
+        crit_str = (
+            f"EPSG={f'EPSG:{epsg}' if epsg is not None else 'Qualquer'} | "
+            f"Versão={versao or 'Qualquer'} | Formato={formato or 'Qualquer'}"
+        )
+        self.log.add(f"Iniciando validação de {len(files)} arquivo(s) ({crit_str})...")
+        self.runner.start(work_validate_epsg, files, epsg, versao, formato)
+
+    def _busy(self, busy: bool) -> None:
+        set_enabled([
+            self.btn_add_files, self.btn_add_dir, self.btn_add_prj, self.btn_clear,
+            self.chk_rec, self.edit_epsg, self.cb_version, self.cb_format,
+            self.chk_auto_txt, self.btn_run,
+        ], not busy)
+        self.edit_txt_out.setEnabled((not busy) and self.chk_auto_txt.isChecked())
+        self.btn_pick_txt.setEnabled((not busy) and self.chk_auto_txt.isChecked())
+        tem = bool(self._results)
+        self.btn_save_txt.setEnabled((not busy) and tem)
+        self.btn_copy_prob.setEnabled(tem)
+        self.btn_run.setText("Validando…" if busy else "▶  Validar Arquivos")
+
+    def _on_event(self, kind: str, *a) -> None:
+        if kind == "progress":
+            done, total = a
+            pct = int(done / total * 100) if total else 0
+            self.pb.setMaximum(100)
+            self.pb.setValue(pct)
+            self.pb.setFormat(f"{pct}% - Validado {done}/{total}")
+        elif kind == "row":
+            arquivo, caminho, is_ok, status_code, epsg_txt, versao_txt, formato_txt, detalhe = a
+            rec = {
+                "arquivo": arquivo,
+                "caminho": caminho,
+                "ok": is_ok,
+                "status": status_code,
+                "epsg": epsg_txt,
+                "versao": versao_txt,
+                "formato": formato_txt,
+                "detalhe": detalhe,
+            }
+            self._results.append(rec)
+            self._add_table_row(rec)
+            ok_n = sum(1 for r in self._results if r["ok"])
+            prob_n = len(self._results) - ok_n
+            self.stats.set("ok", ok_n)
+            self.stats.set("prob", prob_n)
+            if is_ok:
+                self.log.add(f"✔  {arquivo}  —  {epsg_txt} | v{versao_txt} | {formato_txt}", "ok")
+            else:
+                self.log.add(f"✖  {arquivo}  —  [{status_code}] {detalhe}", "err")
+        elif kind == "done":
+            ok_count, prob_count = a
+            self._busy(False)
+            self.pb.setVisible(False)
+            msg_txt = ""
+            if self._auto_txt_path:
+                try:
+                    txt_content = build_epsg_problems_txt(
+                        self._results, self._expected_epsg, self._expected_version, self._expected_format
+                    )
+                    Path(self._auto_txt_path).parent.mkdir(parents=True, exist_ok=True)
+                    Path(self._auto_txt_path).write_text(txt_content, encoding="utf-8")
+                    self.log.add(f"Relatório TXT salvo automaticamente em: {self._auto_txt_path}", "ok")
+                    msg_txt = f"\n\nRelatório TXT salvo em:\n{self._auto_txt_path}"
+                except Exception as exc:  # noqa: BLE001
+                    self.log.add(f"ERRO ao salvar relatório TXT automático: {exc}", "err")
+                    msg_txt = f"\n\nAviso: falha ao salvar TXT automático ({exc})."
+
+            self.status(f"Validação concluída: {ok_count} OK, {prob_count} com problema.")
+            if prob_count == 0:
+                info(self, "Validação concluída",
+                     f"Todos os {ok_count} arquivo(s) atendem aos critérios definidos!{msg_txt}")
+            else:
+                warn(self, "Problemas encontrados na validação",
+                     f"Conformes (OK): {ok_count}\nCom problema: {prob_count}{msg_txt}")
+
+    def on_save_problems_txt(self) -> None:
+        if not self._results:
+            info(self, "Sem resultados", "Execute a validação primeiro.")
+            return
+        sugestao = self._auto_txt_path or self._default_txt_name(
+            self._expected_epsg, self._expected_version, self._expected_format
+        )
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Salvar relatório TXT de problemas", sugestao, "Arquivo de Texto (*.txt);;Todos (*.*)"
+        )
+        if not path:
+            return
+        if not path.lower().endswith(".txt"):
+            path += ".txt"
+        try:
+            txt_content = build_epsg_problems_txt(
+                self._results, self._expected_epsg, self._expected_version, self._expected_format
+            )
+            Path(path).write_text(txt_content, encoding="utf-8")
+            self.log.add(f"Relatório TXT salvo em: {path}", "ok")
+            info(self, "Salvo", f"Relatório TXT salvo em:\n{path}")
+        except Exception as exc:  # noqa: BLE001
+            self.log.add(f"ERRO ao salvar TXT: {exc}", "err")
+            QMessageBox.critical(self, "Erro", f"Falha ao salvar TXT:\n{exc}")
+
+    def on_copy_problems(self) -> None:
+        if not self._results:
+            info(self, "Sem resultados", "Execute a validação primeiro.")
+            return
+        txt = build_epsg_problems_txt(
+            self._results, self._expected_epsg, self._expected_version, self._expected_format
+        )
+        QApplication.clipboard().setText(txt)
+        self.log.add("Relatório de problemas copiado para a área de transferência.", "ok")
+        info(self, "Copiado", "Relatório de problemas copiado para a área de transferência.")
 
 
 
@@ -3975,28 +4841,84 @@ class KeyPointsTab(PoolTab):
 # ==========================================================================
 
 class LatticeTab(PoolTab):
-    HEADERS = ["Folha", "Status", "Pts no TIN", "Vizinhos usados", "Grid (col x lin)", "Tempo (s)"]
+    HEADERS = ["Folha", "Status", "Pts usados", "Vizinhos usados", "Grid (col x lin)", "Tempo (s)"]
     SAIDA_LABEL = "Pasta de saída (Directory):"
-    SPLIT_SIZES = (420, 400)
+    SPLIT_SIZES = (470, 350)
 
     def build_params(self) -> QWidget:
-        g = QGroupBox("Parâmetros (equivalentes ao Export Lattice Model)")
+        g = QGroupBox("Parâmetros de Geração GeoTIFF (TerraScan / TerraModeler  &  Global Mapper 25)")
         f = QFormLayout(g)
+
+        # Seletor de Padrão / Preset
+        self.cb_preset = QComboBox()
+        self.cb_preset.addItem("TerraScan / TerraModeler — Export Lattice Model (Padrão atual)", "TERRASCAN")
+        self.cb_preset.addItem("Global Mapper 25 — MDT / Terreno (Binning Mínimo + LZW)", "GM25_MDT")
+        self.cb_preset.addItem("Global Mapper 25 — MDS / Superfície (Binning Máximo + LZW)", "GM25_MDS")
+        self.cb_preset.addItem("Global Mapper 25 — TIN (Triangulação + Tightness + LZW)", "GM25_TIN")
+        self.cb_preset.addItem("Global Mapper 25 — Binning Médio (Average + LZW)", "GM25_AVG")
+        self.cb_preset.currentIndexChanged.connect(self._on_preset_changed)
+        f.addRow("Padrão / Software:", self.cb_preset)
+
+        self.cb_method = QComboBox()
+        self.cb_method.addItem("Triangulation (TIN — Delaunay Linear)", "TIN")
+        self.cb_method.addItem("Binning — Minimum Value (MDT Global Mapper 25)", "BIN_MIN")
+        self.cb_method.addItem("Binning — Maximum Value (MDS Global Mapper 25)", "BIN_MAX")
+        self.cb_method.addItem("Binning — Average Value (Média Global Mapper 25)", "BIN_AVG")
+        self.cb_method.currentIndexChanged.connect(self._on_method_or_gap_mode_changed)
+        f.addRow("Grid Method (Algoritmo):", self.cb_method)
+
         self.edit_classes = QLineEdit("2,9,103")
         f.addRow("Class (classes separadas por vírgula):", self.edit_classes)
         self.spin_expand = spin_d(0.0, 10000.0, 1.0)
         f.addRow("Expand by (m):", self.spin_expand)
         self.spin_grid = spin_d(0.01, 1000.0, 1.0, 3)
-        f.addRow("Grid spacing (m):", self.spin_grid)
+        f.addRow("Grid spacing / Resolution (m):", self.spin_grid)
+
+        self.cb_gap_mode = QComboBox()
+        self.cb_gap_mode.addItem("Max triangle em metros (TerraModeler)", "MAX_TRI")
+        self.cb_gap_mode.addItem("Grid Tightness em células (Global Mapper 25 — NO_DATA_DIST_MULT)", "TIGHTNESS")
+        self.cb_gap_mode.currentIndexChanged.connect(self._on_method_or_gap_mode_changed)
+        f.addRow("Controle de vazios / bordas:", self.cb_gap_mode)
+
         self.spin_max_tri = spin_d(0.1, 100000.0, 200.0)
-        f.addRow("Max triangle (m, comprimento de aresta):", self.spin_max_tri)
+        f.addRow("Max triangle (m, aresta máxima TIN):", self.spin_max_tri)
+
+        self.spin_tightness = spin_d(0.0, 500.0, 32.0, 1, 1.0)
+        f.addRow("Grid Tightness (células; 0 = sem preencher vazios):", self.spin_tightness)
+
         self.spin_buffer = spin_d(0.0, 100000.0, 100.0)
         f.addRow("Model buffer (m, busca em folhas vizinhas):", self.spin_buffer)
         self.spin_outside = spin_d(-1e9, 1e9, -99999.0)
-        f.addRow("Outside Z (nodata):", self.spin_outside)
-        self.check_tfw = QCheckBox("Create TFW files")
+        f.addRow("Outside Z / NoData:", self.spin_outside)
+
+        # Opções de arquivo GeoTIFF (Global Mapper 25 Export Options)
+        self.cb_sample = QComboBox()
+        self.cb_sample.addItem("Elevation 32-bit Float (Precisão decimal — Recomendado)", "F32")
+        self.cb_sample.addItem("Elevation 16-bit Integer (Metros inteiros — Arquivo menor)", "S16")
+        f.addRow("Sample Type (Tipo vertical):", self.cb_sample)
+
+        self.cb_compress = QComboBox()
+        self.cb_compress.addItem("Nenhuma (Não comprimido — Padrão TerraModeler)", "NONE")
+        self.cb_compress.addItem("LZW (Sem perdas — Padrão Global Mapper 25)", "LZW")
+        self.cb_compress.addItem("Deflate / ZIP (Alta compressão sem perdas — GM 25)", "DEFLATE")
+        self.cb_compress.addItem("PackBits", "PACKBITS")
+        f.addRow("Compressão GeoTIFF:", self.cb_compress)
+
+        self.cb_pixel = QComboBox()
+        self.cb_pixel.addItem("Pixel is Area (Canto — Padrão TerraModeler / GIS)", "AREA")
+        self.cb_pixel.addItem("Pixel is Point (Centro — Elevação Vertical Global Mapper 25)", "POINT")
+        f.addRow("Orientação do Pixel:", self.cb_pixel)
+
+        aux_row = QHBoxLayout()
+        self.check_tfw = QCheckBox("Gerar arquivo .TFW (World File)")
         self.check_tfw.setChecked(True)
-        f.addRow(self.check_tfw)
+        self.check_prj_out = QCheckBox("Gerar arquivo .PRJ (Projeção WKT — Padrão GM 25)")
+        self.check_prj_out.setChecked(False)
+        aux_row.addWidget(self.check_tfw)
+        aux_row.addWidget(self.check_prj_out)
+        aux_row.addStretch(1)
+        f.addRow("Arquivos auxiliares:", aux_row)
+
         self.edit_ext = QLineEdit("tif")
         f.addRow("Extension:", self.edit_ext)
         self.spin_epsg = spin_i(1000, 99999, 31982)
@@ -4010,13 +4932,68 @@ class LatticeTab(PoolTab):
         self.edit_nome_mosaico = QLineEdit("mosaico_geral.tif")
         self.edit_nome_mosaico.setEnabled(False)
         f.addRow("Nome do arquivo do mosaico:", self.edit_nome_mosaico)
+
+        self._on_method_or_gap_mode_changed()
         return g
+
+    def _set_combo_data(self, combo: QComboBox, data_val: str) -> None:
+        idx = combo.findData(data_val)
+        if idx >= 0:
+            combo.setCurrentIndex(idx)
+
+    def _on_method_or_gap_mode_changed(self) -> None:
+        method = self.cb_method.currentData() or "TIN"
+        is_bin = method.startswith("BIN_")
+        if is_bin:
+            # No Binning do Global Mapper 25 o preenchimento de vazios é sempre via Grid Tightness
+            self._set_combo_data(self.cb_gap_mode, "TIGHTNESS")
+            self.cb_gap_mode.setEnabled(False)
+        else:
+            self.cb_gap_mode.setEnabled(True)
+
+        use_tight = is_bin or (self.cb_gap_mode.currentData() == "TIGHTNESS")
+        self.spin_max_tri.setEnabled(not use_tight)
+        self.spin_tightness.setEnabled(use_tight)
+
+    def _on_preset_changed(self) -> None:
+        preset = self.cb_preset.currentData() or "TERRASCAN"
+        if preset == "TERRASCAN":
+            self._set_combo_data(self.cb_method, "TIN")
+            self._set_combo_data(self.cb_gap_mode, "MAX_TRI")
+            self.spin_expand.setValue(1.0)
+            self.spin_max_tri.setValue(200.0)
+            self.spin_outside.setValue(-99999.0)
+            self._set_combo_data(self.cb_sample, "F32")
+            self._set_combo_data(self.cb_compress, "NONE")
+            self._set_combo_data(self.cb_pixel, "AREA")
+            self.check_tfw.setChecked(True)
+            self.check_prj_out.setChecked(False)
+        else:
+            method_map = {
+                "GM25_MDT": "BIN_MIN",
+                "GM25_MDS": "BIN_MAX",
+                "GM25_TIN": "TIN",
+                "GM25_AVG": "BIN_AVG",
+            }
+            self._set_combo_data(self.cb_method, method_map.get(preset, "BIN_MIN"))
+            self._set_combo_data(self.cb_gap_mode, "TIGHTNESS")
+            self.spin_expand.setValue(0.0)
+            self.spin_tightness.setValue(32.0)
+            self.spin_outside.setValue(-32767.0)
+            self._set_combo_data(self.cb_sample, "F32")
+            self._set_combo_data(self.cb_compress, "LZW")
+            self._set_combo_data(self.cb_pixel, "POINT")
+            self.check_tfw.setChecked(True)
+            self.check_prj_out.setChecked(True)
+        self._on_method_or_gap_mode_changed()
 
     def prepare(self, arquivos, pasta_saida):
         classes = parse_classes(self.edit_classes.text())
         if not classes:
             self.log.add("Erro: informe ao menos uma classe válida (ex.: 2,9,103).", "err")
             return None
+        method = self.cb_method.currentData() or "TIN"
+        use_tightness = method.startswith("BIN_") or (self.cb_gap_mode.currentData() == "TIGHTNESS")
         kw = dict(
             output_dir=pasta_saida,
             classes=classes,
@@ -4028,6 +5005,13 @@ class LatticeTab(PoolTab):
             criar_tfw=self.check_tfw.isChecked(),
             extensao=self.edit_ext.text().strip() or "tif",
             epsg=self.spin_epsg.value(),
+            grid_method=method,
+            use_tightness=use_tightness,
+            tightness_cells=self.spin_tightness.value(),
+            sample_type=self.cb_sample.currentData() or "F32",
+            compress=self.cb_compress.currentData() or "NONE",
+            pixel_type=self.cb_pixel.currentData() or "AREA",
+            criar_prj=self.check_prj_out.isChecked(),
         )
         nome_mosaico = self.edit_nome_mosaico.text().strip() or "mosaico_geral.tif"
         args = (arquivos, kw, self.check_mosaico.isChecked(), nome_mosaico,
@@ -5446,6 +6430,7 @@ class MainWindow(QMainWindow):
 
         abas = QTabWidget()
         abas.addTab(MetadataTab(status), "Metadados")
+        abas.addTab(EpsgCheckTab(status), "Validar EPSG/Versão")
         abas.addTab(PrjEditTab(status), "Editar PRJ")
         abas.addTab(PrjCopyTab(status), "Copiador PRJ")
         abas.addTab(LowercaseLazTab(status), ".LAZ → .laz")

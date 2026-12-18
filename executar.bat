@@ -1,15 +1,45 @@
 @echo off
-rem ==========================================================================
-rem  Inicia o LAS / LAZ Toolkit
-rem ==========================================================================
+chcp 65001 >nul
 setlocal
-cd /d "%~dp0"
+pushd "%~dp0"
 
-if exist "%~dp0dist\Ferramentas_LAZ\Ferramentas_LAZ.exe" (
-    cd /d "%~dp0dist\Ferramentas_LAZ"
+rem ==========================================================================
+rem  Inicia o LAS / LAZ Toolkit (suporta caminhos locais e pastas de rede UNC)
+rem ==========================================================================
+
+if exist "dist\Ferramentas_LAZ\Ferramentas_LAZ.exe" (
+    pushd "dist\Ferramentas_LAZ"
     start "" "Ferramentas_LAZ.exe"
-) else if exist "%~dp0.venv\Scripts\pythonw.exe" (
-    start "" "%~dp0.venv\Scripts\pythonw.exe" "%~dp0Ferramentas_LAZ.py"
+    if errorlevel 1 (
+        echo [ERRO] Falha ao iniciar dist\Ferramentas_LAZ\Ferramentas_LAZ.exe.
+        popd
+        popd
+        pause
+        exit /b 1
+    )
+    popd
+) else if exist ".venv\Scripts\pythonw.exe" (
+    start "" ".venv\Scripts\pythonw.exe" "Ferramentas_LAZ.py"
+    if errorlevel 1 (
+        echo [ERRO] Falha ao iniciar a aplicacao com .venv\Scripts\pythonw.exe.
+        popd
+        pause
+        exit /b 1
+    )
 ) else (
-    start "" pythonw "%~dp0Ferramentas_LAZ.py"
+    where pyw >nul 2>nul
+    if not errorlevel 1 (
+        start "" pyw "Ferramentas_LAZ.py"
+    ) else (
+        start "" pythonw "Ferramentas_LAZ.py"
+    )
+    if errorlevel 1 (
+        echo [ERRO] Python nao encontrado. Execute build_exe.bat ou instale Python 3.11+.
+        popd
+        pause
+        exit /b 1
+    )
 )
+
+popd
+exit /b 0
